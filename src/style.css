@@ -34,7 +34,7 @@
 [data-theme='candy'] { --light: #fde2f3; --dark: #c26ad6; --last: rgba(250, 204, 21, 0.5); --sel: rgba(34, 211, 238, 0.55); }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; height: 100%; overscroll-behavior: none; }
+html, body { margin: 0; height: 100%; overscroll-behavior: none; touch-action: manipulation; }
 body {
   min-height: 100dvh;
   background:
