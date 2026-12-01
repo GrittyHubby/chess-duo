@@ -11,6 +11,7 @@ import { store, type Settings, type ThemeId } from './storage';
 import { buzz, play, setHaptics, setSound, unlockAudio, type Sfx } from './sound';
 import { qrSvg } from './qr';
 import { codeFromText, startScan, type ScanHandle } from './scanner';
+import { clearPendingJoin, pendingJoin, registerServiceWorker, stashPendingJoin } from './pwa';
 import { $, closeAllSheets, confirmSheet, esc, sheet, toast } from './ui';
 
 // ------------------------------------------------------------------ state
@@ -112,6 +113,7 @@ function events(): SessionEvents {
     onState: (st, local) => onState(st, local),
     onEmote: (e) => showEmote('opp', e),
     onPeer: (up) => {
+      if (up && mode === 'guest') clearPendingJoin(); // the share-link join is done
       if (up && !everConnected) {
         everConnected = true;
         play('start');
@@ -369,19 +371,34 @@ function showGame() {
   $('#board-box').appendChild(board.el);
   areaObserver?.disconnect();
   areaObserver = new ResizeObserver(() => fitBoard());
-  areaObserver.observe($('#board-area'));
+  areaObserver.observe($('main.game'));
   fitBoard();
   renderGame(false);
   if (mode !== 'local') requestWake();
 }
 
+/**
+ * Size the board to the space the rest of the layout leaves free. The player cards hug the
+ * board; on tall phones the spare height collects above the action bar (thumb zone) instead
+ * of as an empty band around a vertically-centered board.
+ */
 function fitBoard() {
+  const game = document.querySelector<HTMLElement>('main.game');
   const area = document.getElementById('board-area');
   const box = document.getElementById('board-box');
-  if (!area || !box) return;
-  const r = area.getBoundingClientRect();
-  const size = Math.floor(Math.min(r.width, r.height) / 8) * 8;
-  box.style.width = box.style.height = `${Math.max(size, 160)}px`;
+  if (!game || !area || !box) return;
+  const cs = getComputedStyle(game);
+  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+  const gap = parseFloat(cs.rowGap) || 0;
+  const kids = Array.from(game.children) as HTMLElement[];
+  let others = gap * Math.max(0, kids.length - 1);
+  for (const k of kids) if (k !== area) others += k.getBoundingClientRect().height;
+  const availH = game.clientHeight - padY - others;
+  const availW = game.clientWidth - padX;
+  const size = Math.max(160, Math.floor(Math.min(availW, availH) / 8) * 8);
+  box.style.width = box.style.height = `${size}px`;
+  area.style.height = `${size}px`;
 }
 addEventListener('resize', fitBoard);
 
@@ -564,7 +581,7 @@ function showResult(st: MatchState) {
       emoji = '🏆';
     } else {
       headline = `${esc(nameOf(st, otherRole(me)))} wins`;
-      emoji = '😤';
+      emoji = '🤝';
     }
   }
   const score = mode === 'local' ? '' : `<div class="scoreline"><span>${esc(nameOf(st, 'host'))}</span><b>${fmtScore(st.score.host)} – ${fmtScore(st.score.guest)}</b><span>${esc(nameOf(st, 'guest'))}</span></div>`;
@@ -670,6 +687,7 @@ async function doAction(act: string, el?: HTMLElement) {
       installEvt = null;
       return;
     case 'home':
+      clearPendingJoin();
       teardown();
       return showHome();
     case 'leave': {
@@ -677,6 +695,7 @@ async function doAction(act: string, el?: HTMLElement) {
         const ok = await confirmSheet('Leave this game?', 'The game stays saved on this phone. You can resume it from the home screen.', 'Leave');
         if (!ok) return;
       } else if (mode !== 'local') store.saveOnline(null);
+      clearPendingJoin();
       teardown();
       return showHome();
     }
@@ -808,6 +827,7 @@ function openCreate() {
 }
 
 function openJoin(prefill = '') {
+  let joining = false;
   const s = sheet(
     `
     <h2>Join a game</h2>
@@ -819,7 +839,12 @@ function openJoin(prefill = '') {
       <button class="btn primary" id="go">Join</button>
     </div>
     <div class="scanner" id="scanner" hidden><video playsinline muted></video><div class="scan-frame"></div><p class="muted small" id="scan-msg">Point at the QR code on the other phone</p></div>`,
-    { onClose: closeScanner },
+    {
+      onClose: () => {
+        closeScanner();
+        if (!joining) clearPendingJoin(); // dismissed: forget the share-link join
+      },
+    },
   );
   const input = s.el.querySelector<HTMLInputElement>('#f-code')!;
   input.addEventListener('input', () => {
@@ -836,6 +861,8 @@ function openJoin(prefill = '') {
       return;
     }
     saveName(s.el);
+    joining = true;
+    if (code !== prefill) clearPendingJoin();
     s.close();
     const saved = store.online();
     resultShownFor = '';
@@ -1020,14 +1047,21 @@ addEventListener('beforeinstallprompt', (e) => {
   if (currentView === 'home') showHome();
 });
 
+/** Join from a share link (#join=CODE) or from a join stashed before a reload. */
 function handleHash(): boolean {
-  const code = codeFromText(location.hash);
+  const fromHash = codeFromText(location.hash);
+  if (fromHash) {
+    stashPendingJoin(fromHash); // survives any reload until the join completes or is abandoned
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  const code = fromHash ?? pendingJoin();
   if (!code) return false;
-  history.replaceState(null, '', location.pathname + location.search);
   const saved = store.online();
   if (saved && saved.room === code) {
-    if (saved.role === 'host' && saved.state) startHost(saved.state);
-    else startGuest(code, saved.state);
+    if (saved.role === 'host' && saved.state) {
+      clearPendingJoin();
+      startHost(saved.state);
+    } else startGuest(code, saved.state);
     return true;
   }
   if (!settings.name) {
@@ -1047,27 +1081,9 @@ addEventListener('hashchange', () => {
 
 function registerSW() {
   if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
-  let refreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (refreshing) return;
-    refreshing = true;
-    location.reload();
-  });
-  navigator.serviceWorker
-    .register('./sw.js', { scope: './' })
-    .then((reg) => {
-      const offer = (w: ServiceWorker) =>
-        toast('A new version is ready', { ms: 15000, action: { label: 'Update', run: () => w.postMessage({ type: 'SKIP_WAITING' }) } });
-      if (reg.waiting && navigator.serviceWorker.controller) offer(reg.waiting);
-      reg.addEventListener('updatefound', () => {
-        const w = reg.installing;
-        w?.addEventListener('statechange', () => {
-          if (w.state === 'installed' && navigator.serviceWorker.controller) offer(w);
-        });
-      });
-      setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
-    })
-    .catch(() => {});
+  void registerServiceWorker(navigator.serviceWorker, () => location.reload(), (w) =>
+    toast('A new version is ready', { ms: 15000, action: { label: 'Update', run: () => w.postMessage({ type: 'SKIP_WAITING' }) } }),
+  );
 }
 
 // ------------------------------------------------------------------ boot

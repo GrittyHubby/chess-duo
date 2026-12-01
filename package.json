@@ -1,6 +1,6 @@
 {
   "name": "chess-duo",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Two-player chess PWA: play phone-to-phone over WebRTC or pass-and-play offline.",
   "type": "module",

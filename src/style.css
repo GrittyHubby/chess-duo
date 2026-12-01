@@ -177,7 +177,7 @@ h1 { font-size: 2.6rem; margin: 0; letter-spacing: -0.02em; }
   100% { opacity: 0; transform: translateY(-90%) scale(0.9); }
 }
 
-.board-area { flex: 1; min-height: 0; display: grid; place-items: center; }
+.board-area { flex: none; display: grid; place-items: center; }
 .board-box { position: relative; }
 .board {
   position: absolute; inset: 0; border-radius: 10px; overflow: hidden;
@@ -237,7 +237,7 @@ h1 { font-size: 2.6rem; margin: 0; letter-spacing: -0.02em; }
 .mn { color: var(--muted); font-size: 0.82rem; margin-left: 6px; }
 .mv { padding: 4px 8px; border-radius: 8px; font-weight: 600; font-size: 0.92rem; }
 .mv.cur { background: var(--accent); color: white; }
-.actions { display: flex; gap: 6px; }
+.actions { display: flex; gap: 6px; margin-top: auto; }
 .act {
   flex: 1; min-height: 58px; border-radius: 14px; background: var(--card); border: 1px solid var(--line);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 1.25rem;

@@ -1,7 +1,7 @@
 // Host / guest / local sessions on top of the pure reducer. Transport-agnostic:
 // anything that can deliver ordered JSON messages implements `Link`.
 import {
-  PROTO, isMatchState, isMsg, mergeOnHello, newId, reduce, roleOf,
+  PROTO, isAction, isMatchState, isMsg, sanitizeName, mergeOnHello, newId, reduce, roleOf,
   type Action, type MatchState, type Msg, type Role,
 } from './protocol';
 import { replay } from './game';
@@ -56,16 +56,17 @@ export class HostSession implements Session {
           return;
         }
         // Another device may only take the seat if the current guest is gone.
-        if (this.link && this.link !== link && this.link.open && this.guestClientId !== m.clientId) {
+        if (this.link && this.link !== link && this.link.open && (typeof m.clientId !== 'string' || this.guestClientId !== m.clientId)) {
           link.send({ t: 'error', code: 'busy', message: 'This game already has two players.' });
           return;
         }
         if (this.link && this.link !== link) this.link.close();
         this.link = link;
-        this.guestClientId = m.clientId;
+        this.guestClientId = typeof m.clientId === 'string' ? m.clientId.slice(0, 40) : null;
         let st = mergeOnHello(this.state, isMatchState(m.state) ? m.state : null);
-        if (m.name && st.names.guest !== m.name.slice(0, 20)) {
-          st = { ...st, rev: st.rev + 1, names: { ...st.names, guest: m.name.slice(0, 20) } };
+        const name = sanitizeName(m.name);
+        if (name && st.names.guest !== name) {
+          st = { ...st, rev: st.rev + 1, names: { ...st.names, guest: name } };
         }
         const changed = st !== this.state;
         this.state = st;
@@ -76,6 +77,10 @@ export class HostSession implements Session {
       }
       case 'act': {
         if (link !== this.link) return;
+        if (!isAction(m.act)) {
+          link.send({ t: 'state', state: this.state });
+          return;
+        }
         const r = reduce(this.state, m.act, 'guest', { newGameId: this.newGameId });
         if (r.ok && r.state !== this.state) {
           this.state = r.state;
@@ -175,7 +180,7 @@ export class GuestSession implements Session {
         link.send({ t: 'pong', ts: m.ts });
         return;
       case 'error':
-        this.ev.onError?.(m.code, m.message);
+        this.ev.onError?.(String(m.code), String(m.message ?? '').slice(0, 200));
         return;
     }
   }

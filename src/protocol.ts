@@ -44,6 +44,36 @@ export type Msg =
   | { t: 'pong'; ts: number }
   | { t: 'error'; code: 'proto' | 'room' | 'busy'; message: string };
 
+export const OFFER_KINDS: readonly OfferKind[] = ['draw', 'takeback', 'rematch'];
+const isStr = (x: unknown): x is string => typeof x === 'string';
+
+/** Strip control characters and cap the length; anything that isn't a string becomes ''. */
+export function sanitizeName(x: unknown): string {
+  if (typeof x !== 'string') return '';
+  return x.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 20);
+}
+
+/** Strict structural check for actions arriving from the other phone. */
+export function isAction(x: unknown): x is Action {
+  if (!x || typeof x !== 'object') return false;
+  const a = x as Record<string, unknown>;
+  switch (a.a) {
+    case 'name':
+      return isStr(a.name);
+    case 'move':
+      return isStr(a.gameId) && Number.isInteger(a.ply) && (a.ply as number) >= 0 && isStr(a.uci) && UCI_RE.test(a.uci);
+    case 'resign':
+      return isStr(a.gameId);
+    case 'offer':
+    case 'cancel':
+      return isStr(a.gameId) && OFFER_KINDS.includes(a.kind as OfferKind);
+    case 'answer':
+      return isStr(a.gameId) && OFFER_KINDS.includes(a.kind as OfferKind) && typeof a.accept === 'boolean';
+    default:
+      return false;
+  }
+}
+
 export const EMOTES = ['👍', '😮', '😂', '😬', '🔥', '🤝', 'GG'];
 
 export function other(s: Side): Side {
@@ -144,8 +174,9 @@ function scoreAfter(st: MatchState, o: Outcome): MatchState['score'] {
  */
 export function reduce(st: MatchState, act: Action, by: Role, opts: ReduceOpts = {}): ReduceResult {
   const fail = (error: string): ReduceResult => ({ state: st, ok: false, error });
+  if (!isAction(act)) return fail('bad-action');
   if (act.a === 'name') {
-    const name = String(act.name).slice(0, 20);
+    const name = sanitizeName(act.name);
     if (st.names[by] === name) return { state: st, ok: true };
     return { state: bump({ ...st, names: { ...st.names, [by]: name } }, null, by), ok: true };
   }
@@ -220,6 +251,8 @@ export function reduce(st: MatchState, act: Action, by: Role, opts: ReduceOpts =
       };
       return { state: bump(next, 'rematch', by, 'rematch'), ok: true };
     }
+    default:
+      return fail('bad-action');
   }
 }
 
@@ -232,7 +265,18 @@ export function reduce(st: MatchState, act: Action, by: Role, opts: ReduceOpts =
 export function mergeOnHello(host: MatchState, guest: MatchState | null): MatchState {
   if (!guest || guest.v !== 1 || guest.room !== host.room) return host;
   if (host.rev === 0 && host.moves.length === 0 && guest.rev > 0) {
-    return replay(guest.moves) ? { ...guest, rev: guest.rev + 1, note: null } : host;
+    // Recover only the game itself (id + moves, re-validated). Colors, names, score and
+    // results stay the host's own, so a guest can't forge them into a fresh room.
+    if (typeof guest.gameId !== 'string' || !guest.gameId || !Array.isArray(guest.moves) || !replay(guest.moves)) return host;
+    let st: MatchState = { ...host, gameId: guest.gameId.slice(0, 32), moves: [], offer: null, ended: null, note: null };
+    for (let i = 0; i < guest.moves.length; i++) {
+      const c = replay(st.moves)!;
+      const by = roleOf(st, c.turn());
+      const r = reduce(st, { a: 'move', gameId: st.gameId, ply: i, uci: guest.moves[i] }, by);
+      if (!r.ok) return host;
+      st = r.state;
+    }
+    return { ...st, score: host.score, rev: Math.max(st.rev, guest.rev) + 1 };
   }
   if (guest.gameId !== host.gameId || host.ended) return host;
   if (guest.moves.length <= host.moves.length) return host;
@@ -263,6 +307,12 @@ export function isMatchState(x: unknown): x is MatchState {
     typeof s.rev === 'number' &&
     (s.hostColor === 'w' || s.hostColor === 'b') &&
     Array.isArray(s.moves) &&
-    s.moves.every((m) => typeof m === 'string' && UCI_RE.test(m))
+    s.moves.every((m) => typeof m === 'string' && UCI_RE.test(m)) &&
+    typeof s.room === 'string' &&
+    typeof s.gameNo === 'number' &&
+    !!s.names && typeof s.names.host === 'string' && typeof s.names.guest === 'string' &&
+    !!s.score && typeof s.score.host === 'number' && typeof s.score.guest === 'number' &&
+    (s.offer === null || (OFFER_KINDS.includes(s.offer?.kind) && (s.offer?.by === 'host' || s.offer?.by === 'guest'))) &&
+    (s.ended === null || ((s.ended?.reason === 'resign' || s.ended?.reason === 'agreement') && [null, 'w', 'b'].includes(s.ended?.winner)))
   );
 }
