@@ -49,21 +49,29 @@ function read<T>(key: string): T | null {
     return null;
   }
 }
-function write(key: string, v: unknown) {
+let lastWriteOk = true;
+/** Returns false when the browser refused to store (private mode, quota, storage disabled). */
+function write(key: string, v: unknown): boolean {
   try {
     if (v === null) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(v));
+    lastWriteOk = true;
   } catch {
-    /* private mode / quota: play on without persistence */
+    lastWriteOk = false; // play on without persistence, but never claim the game is saved
   }
+  return lastWriteOk;
 }
 
 export const store = {
+  /** Whether the most recent save succeeded. */
+  savesWorking(): boolean {
+    return lastWriteOk;
+  },
   settings(): Settings {
     return { ...DEFAULTS, ...(read<Partial<Settings>>(K.settings) ?? {}) };
   },
-  saveSettings(s: Settings) {
-    write(K.settings, s);
+  saveSettings(s: Settings): boolean {
+    return write(K.settings, s);
   },
   clientId(): string {
     let id = read<string>(K.client);
@@ -76,13 +84,13 @@ export const store = {
   online(): SavedOnline | null {
     return read<SavedOnline>(K.online);
   },
-  saveOnline(v: SavedOnline | null) {
-    write(K.online, v);
+  saveOnline(v: SavedOnline | null): boolean {
+    return write(K.online, v);
   },
   local(): MatchState | null {
     return read<MatchState>(K.local);
   },
-  saveLocal(v: MatchState | null) {
-    write(K.local, v);
+  saveLocal(v: MatchState | null): boolean {
+    return write(K.local, v);
   },
 };

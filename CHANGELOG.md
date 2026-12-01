@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.2 — 2026-12-01 (outside review claims checked)
+
+An outside review (written against a different, earlier build) raised four claims. Each was checked against this code:
+
+- **Board colors reversed: not reproduced.** a1 and h8 are dark and h1 and a8 light in both orientations. Added `test/board.test.ts` to check all 64 squares and each side's bottom-left corner, so it stays that way.
+- **One installation deleting another's offline cache: real (latent).** The service worker deleted every `chess-duo-*` cache except its own, so two builds under different sub-paths of the same origin (e.g. two projects on `<user>.github.io`) would wipe each other.
+  - Cache names now include the exact registration scope (`chess-duo|<scope>|<version>`). Cleanup only touches this scope's old versions, and lookups read only this scope's cache.
+  - The unscoped 1.0.0/1.0.1 cache names are removed once, as a migration.
+  - New `test/sw.test.ts` runs the worker in a vm with an origin-wide fake CacheStorage across two sub-paths. It fails on 1.0.1.
+- **Drag handling: partly real.** Pointer capture, `pointercancel`/`lostpointercapture` cleanup and the 6 px tap-vs-drag threshold were already in place, and nothing is redrawn mid-gesture. The gap was multi-touch: a second finger during a drag could select or even move a piece, and its `pointercancel` ended the first finger's drag.
+  - Now only one gesture is handled at a time, and cancel/lost-capture events must match the dragging pointer.
+  - Tests cover a second finger during a drag (fails on 1.0.1), and jitter-as-tap plus cancel snapping the piece back.
+- **Misleading "game saved" message: partly real.** No such notice existed, but the Leave dialog always said the game "stays saved", even though save failures (private browsing, full storage) were silently swallowed.
+  - Saves now report success, and the first failure shows a warning that the game can't be saved.
+  - The Leave dialog only promises a resume when the latest save actually worked, and mentions that starting or joining another online game replaces the saved one.
+  - New `test/save-status.test.ts` fails on 1.0.1.
+
+
 ## 1.0.1 — 2026-12-01 (QA fixes for 78b83d2)
 
 **P1: share links keep their join on a first visit**

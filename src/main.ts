@@ -90,9 +90,15 @@ function transportFor(): Transport {
   return new PeerTransport({ turnUrl: settings.turnUrl.trim(), turnUser: settings.turnUser, turnPass: settings.turnPass });
 }
 
+let saveWarned = false;
 function persist(st: MatchState) {
-  if (mode === 'local') store.saveLocal(st);
-  else if (mode) store.saveOnline({ role: mode, room: st.room, state: st, savedAt: Date.now() });
+  let ok = true;
+  if (mode === 'local') ok = store.saveLocal(st);
+  else if (mode) ok = store.saveOnline({ role: mode, room: st.room, state: st, savedAt: Date.now() });
+  if (!ok && !saveWarned) {
+    saveWarned = true; // say it once, and keep it on screen long enough to read
+    toast("⚠️ This phone can't save the game (private browsing or storage full). Keep the app open until the game ends.", { ms: 9000 });
+  } else if (ok) saveWarned = false;
 }
 
 function teardown() {
@@ -692,7 +698,11 @@ async function doAction(act: string, el?: HTMLElement) {
       return showHome();
     case 'leave': {
       if (mode !== 'local' && st && st.moves.length && !outcomeOf(st).over) {
-        const ok = await confirmSheet('Leave this game?', 'The game stays saved on this phone. You can resume it from the home screen.', 'Leave');
+        // Only promise a resume if the latest save actually landed.
+        const body = store.savesWorking()
+          ? 'The game stays saved on this phone. You can resume it from the home screen (starting or joining another online game replaces it).'
+          : "This phone couldn't save the game, so leaving will lose it.";
+        const ok = await confirmSheet('Leave this game?', body, 'Leave', { danger: !store.savesWorking() });
         if (!ok) return;
       } else if (mode !== 'local') store.saveOnline(null);
       clearPendingJoin();

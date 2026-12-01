@@ -74,8 +74,8 @@ export class Board {
     this.el.addEventListener('pointerdown', (e) => this.down(e));
     this.el.addEventListener('pointermove', (e) => this.moveDrag(e));
     this.el.addEventListener('pointerup', (e) => this.up(e));
-    this.el.addEventListener('pointercancel', () => this.cancelDrag());
-    this.el.addEventListener('lostpointercapture', () => this.drag && this.cancelDrag());
+    this.el.addEventListener('pointercancel', (e) => this.drag?.pointerId === e.pointerId && this.cancelDrag());
+    this.el.addEventListener('lostpointercapture', (e) => this.drag?.pointerId === e.pointerId && this.cancelDrag());
     // iOS Safari: stop the page from scrolling/zooming while a finger is on the board.
     this.el.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
     this.el.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -254,6 +254,11 @@ export class Board {
 
   private down(e: PointerEvent) {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    // One gesture at a time: a second finger during a drag must not select or move anything.
+    if (this.drag) {
+      e.preventDefault();
+      return;
+    }
     if (this.promo) return;
     const sq = this.squareAt(e.clientX, e.clientY);
     if (!sq) return;
