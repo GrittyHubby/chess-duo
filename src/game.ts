@@ -1,7 +1,7 @@
 // Pure chess helpers around chess.js. No DOM here, so everything is unit-testable.
 import { Chess, type Move, type Square, type PieceSymbol, type Color } from 'chess.js';
 
-export type { Square, PieceSymbol, Color };
+export type { Square, PieceSymbol, Color, Move };
 export type Side = 'w' | 'b';
 
 export type Outcome =
