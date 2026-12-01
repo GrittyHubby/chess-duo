@@ -213,9 +213,6 @@ export class PeerTransport implements Transport {
     peer.on('connection', (conn) => {
       conn.on('open', () => {
         const link = new PeerLink(conn);
-        link.onClose = () => {
-          // Session's onClose wrapper is chained by the app.
-        };
         this.link = link;
         this.h!.onLink(link);
         this.h!.onStatus('connected');
@@ -294,6 +291,10 @@ export class PeerTransport implements Transport {
     }, 15000);
     conn.on('open', () => {
       clearTimeout(timeout);
+      if (this.link?.open) {
+        conn.close(); // a slower duplicate dial finished after we were already connected
+        return;
+      }
       this.attempt = 0;
       const link = new PeerLink(conn);
       this.link = link;

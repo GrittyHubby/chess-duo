@@ -147,7 +147,10 @@ function wireTransport(room: string, as: 'host' | 'join') {
       l.onMessage = (m) => s.receive(l, m);
       l.onClose = () => {
         s.detach(l);
-        if (link === l) link = null;
+        if (link === l) {
+          link = null;
+          if (mode === 'host') net = 'waiting'; // host stays reachable; the guest redials
+        }
         renderGame();
       };
       s.attach(l);
