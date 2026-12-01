@@ -1,0 +1,268 @@
+// Match state, actions and the authoritative reducer. Pure and transport-agnostic.
+import { Chess, replay, ruleOutcome, tryMove, UCI_RE, type Outcome, type Side, type Uci } from './game';
+
+export const PROTO = 1;
+export type Role = 'host' | 'guest';
+export type OfferKind = 'draw' | 'takeback' | 'rematch';
+
+export interface Note {
+  rev: number;
+  kind: 'offer' | 'accepted' | 'declined' | 'cancelled' | 'resigned' | 'rematch';
+  offer?: OfferKind;
+  by: Role;
+}
+
+export interface MatchState {
+  v: 1;
+  room: string; // '' for pass-and-play
+  gameId: string; // changes on every rematch
+  gameNo: number;
+  rev: number; // bumped by the host on every accepted change
+  hostColor: Side;
+  moves: Uci[];
+  ended: null | { reason: 'resign' | 'agreement'; winner: Side | null };
+  offer: null | { kind: OfferKind; by: Role };
+  names: { host: string; guest: string };
+  score: { host: number; guest: number }; // running match score (draw = 0.5 each)
+  note: Note | null;
+}
+
+export type Action =
+  | { a: 'move'; gameId: string; ply: number; uci: Uci }
+  | { a: 'resign'; gameId: string }
+  | { a: 'offer'; gameId: string; kind: OfferKind }
+  | { a: 'answer'; gameId: string; kind: OfferKind; accept: boolean }
+  | { a: 'cancel'; gameId: string; kind: OfferKind }
+  | { a: 'name'; name: string };
+
+export type Msg =
+  | { t: 'hello'; proto: number; room: string; clientId: string; name: string; state: MatchState | null }
+  | { t: 'state'; state: MatchState }
+  | { t: 'act'; act: Action }
+  | { t: 'emote'; e: string }
+  | { t: 'ping'; ts: number }
+  | { t: 'pong'; ts: number }
+  | { t: 'error'; code: 'proto' | 'room' | 'busy'; message: string };
+
+export const EMOTES = ['👍', '😮', '😂', '😬', '🔥', '🤝', 'GG'];
+
+export function other(s: Side): Side {
+  return s === 'w' ? 'b' : 'w';
+}
+export function otherRole(r: Role): Role {
+  return r === 'host' ? 'guest' : 'host';
+}
+export function colorOf(st: MatchState, r: Role): Side {
+  return r === 'host' ? st.hostColor : other(st.hostColor);
+}
+export function roleOf(st: MatchState, s: Side): Role {
+  return st.hostColor === s ? 'host' : 'guest';
+}
+
+export function newId(len = 8): string {
+  const a = new Uint8Array(len);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => (b % 36).toString(36)).join('');
+}
+
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I/L
+export function newRoomCode(len = 5): string {
+  const a = new Uint8Array(len);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+}
+export function normalizeCode(input: string): string {
+  return input.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+export function isRoomCode(s: string): boolean {
+  return new RegExp(`^[${CODE_ALPHABET}]{4,8}$`).test(s);
+}
+
+export function newMatch(opts: { room: string; hostColor: Side; hostName?: string; guestName?: string; gameId?: string }): MatchState {
+  return {
+    v: 1,
+    room: opts.room,
+    gameId: opts.gameId ?? newId(),
+    gameNo: 1,
+    rev: 0,
+    hostColor: opts.hostColor,
+    moves: [],
+    ended: null,
+    offer: null,
+    names: { host: opts.hostName ?? '', guest: opts.guestName ?? '' },
+    score: { host: 0, guest: 0 },
+    note: null,
+  };
+}
+
+/** Full outcome: agreed/resigned result first, then the rules. */
+export function outcomeOf(st: MatchState, chess?: Chess): Outcome {
+  if (st.ended) return { over: true, winner: st.ended.winner, reason: st.ended.reason };
+  const c = chess ?? replay(st.moves);
+  if (!c) return { over: false };
+  return ruleOutcome(c);
+}
+
+/** How many plies a takeback asked by `by` would undo right now (0 = not possible). */
+export function takebackPlies(st: MatchState, by: Role): number {
+  const n = st.moves.length;
+  if (n === 0) return 0;
+  const mine = colorOf(st, by);
+  const lastMover: Side = n % 2 === 1 ? 'w' : 'b';
+  if (lastMover === mine) return 1;
+  return n >= 2 ? 2 : 0; // opponent replied: undo their reply and my move
+}
+
+export interface ReduceResult {
+  state: MatchState;
+  ok: boolean;
+  error?: string;
+}
+
+export interface ReduceOpts {
+  newGameId?: () => string;
+}
+
+function bump(st: MatchState, note: Note['kind'] | null, by: Role, offer?: OfferKind): MatchState {
+  const rev = st.rev + 1;
+  return { ...st, rev, note: note ? { rev, kind: note, by, ...(offer ? { offer } : {}) } : st.note };
+}
+
+function scoreAfter(st: MatchState, o: Outcome): MatchState['score'] {
+  if (!o.over) return st.score;
+  const s = { ...st.score };
+  if (o.winner === null) {
+    s.host += 0.5;
+    s.guest += 0.5;
+  } else s[roleOf(st, o.winner)] += 1;
+  return s;
+}
+
+/**
+ * The single authoritative state transition. The host (or the pass-and-play device)
+ * runs every action through this; guests only use it for optimistic local moves.
+ */
+export function reduce(st: MatchState, act: Action, by: Role, opts: ReduceOpts = {}): ReduceResult {
+  const fail = (error: string): ReduceResult => ({ state: st, ok: false, error });
+  if (act.a === 'name') {
+    const name = String(act.name).slice(0, 20);
+    if (st.names[by] === name) return { state: st, ok: true };
+    return { state: bump({ ...st, names: { ...st.names, [by]: name } }, null, by), ok: true };
+  }
+  if (act.gameId !== st.gameId) return fail('stale-game');
+  const chess = replay(st.moves);
+  if (!chess) return fail('corrupt');
+  const out = outcomeOf(st, chess);
+  const me = colorOf(st, by);
+
+  switch (act.a) {
+    case 'move': {
+      if (out.over) return fail('game-over');
+      if (act.ply !== st.moves.length) return fail('wrong-ply');
+      if (chess.turn() !== me) return fail('not-your-turn');
+      if (typeof act.uci !== 'string' || !UCI_RE.test(act.uci)) return fail('bad-move');
+      const mv = tryMove(chess, act.uci);
+      if (!mv) return fail('illegal');
+      // A pending offer from the opponent is implicitly declined by moving.
+      const offer = st.offer && st.offer.by !== by ? null : st.offer;
+      let next: MatchState = { ...st, moves: [...st.moves, act.uci], offer };
+      const after = ruleOutcome(chess);
+      if (after.over) next = { ...next, offer: null, score: scoreAfter(st, after) };
+      return { state: bump(next, null, by), ok: true };
+    }
+    case 'resign': {
+      if (out.over) return fail('game-over');
+      const ended = { reason: 'resign' as const, winner: other(me) };
+      const next = { ...st, ended, offer: null };
+      return { state: bump({ ...next, score: scoreAfter(st, { over: true, ...ended }) }, 'resigned', by), ok: true };
+    }
+    case 'offer': {
+      if (st.offer) return fail('offer-pending');
+      if (act.kind === 'rematch') {
+        if (!out.over) return fail('game-not-over');
+      } else {
+        if (out.over) return fail('game-over');
+        if (act.kind === 'takeback' && takebackPlies(st, by) === 0) return fail('nothing-to-take-back');
+      }
+      return { state: bump({ ...st, offer: { kind: act.kind, by } }, 'offer', by, act.kind), ok: true };
+    }
+    case 'cancel': {
+      if (!st.offer || st.offer.by !== by || st.offer.kind !== act.kind) return fail('no-offer');
+      return { state: bump({ ...st, offer: null }, 'cancelled', by, act.kind), ok: true };
+    }
+    case 'answer': {
+      if (!st.offer || st.offer.kind !== act.kind || st.offer.by === by) return fail('no-offer');
+      if (!act.accept) return { state: bump({ ...st, offer: null }, 'declined', by, act.kind), ok: true };
+      const asker = st.offer.by;
+      if (act.kind === 'draw') {
+        if (out.over) return fail('game-over');
+        const ended = { reason: 'agreement' as const, winner: null };
+        const next = { ...st, offer: null, ended, score: scoreAfter(st, { over: true, ...ended }) };
+        return { state: bump(next, 'accepted', by, 'draw'), ok: true };
+      }
+      if (act.kind === 'takeback') {
+        if (out.over) return fail('game-over');
+        const n = takebackPlies(st, asker);
+        if (n === 0) return fail('nothing-to-take-back');
+        const next = { ...st, offer: null, moves: st.moves.slice(0, st.moves.length - n) };
+        return { state: bump(next, 'accepted', by, 'takeback'), ok: true };
+      }
+      // rematch: fresh game, colors swapped, score kept
+      if (!out.over) return fail('game-not-over');
+      const next: MatchState = {
+        ...st,
+        gameId: opts.newGameId ? opts.newGameId() : newId(),
+        gameNo: st.gameNo + 1,
+        hostColor: other(st.hostColor),
+        moves: [],
+        ended: null,
+        offer: null,
+      };
+      return { state: bump(next, 'rematch', by, 'rematch'), ok: true };
+    }
+  }
+}
+
+/**
+ * Host-side reconciliation when a guest (re)connects with its own copy.
+ * Host is authoritative, except: (1) the same game where the guest holds a longer,
+ * fully legal history that extends the host's (e.g. a move sent just before a drop),
+ * or (2) the host lost its storage (rev 0, no moves) and the guest knows this room.
+ */
+export function mergeOnHello(host: MatchState, guest: MatchState | null): MatchState {
+  if (!guest || guest.v !== 1 || guest.room !== host.room) return host;
+  if (host.rev === 0 && host.moves.length === 0 && guest.rev > 0) {
+    return replay(guest.moves) ? { ...guest, rev: guest.rev + 1, note: null } : host;
+  }
+  if (guest.gameId !== host.gameId || host.ended) return host;
+  if (guest.moves.length <= host.moves.length) return host;
+  for (let i = 0; i < host.moves.length; i++) if (host.moves[i] !== guest.moves[i]) return host;
+  // Re-validate the extension move by move through the reducer, as the guest.
+  let st = host;
+  for (let i = host.moves.length; i < guest.moves.length; i++) {
+    const r = reduce(st, { a: 'move', gameId: st.gameId, ply: i, uci: guest.moves[i] }, 'guest');
+    if (!r.ok) return st;
+    st = r.state;
+  }
+  return st;
+}
+
+/** Light structural validation of anything that comes off the wire. */
+export function isMsg(x: unknown): x is Msg {
+  if (!x || typeof x !== 'object') return false;
+  const t = (x as { t?: unknown }).t;
+  return typeof t === 'string' && ['hello', 'state', 'act', 'emote', 'ping', 'pong', 'error'].includes(t);
+}
+
+export function isMatchState(x: unknown): x is MatchState {
+  const s = x as MatchState;
+  return (
+    !!s &&
+    s.v === 1 &&
+    typeof s.gameId === 'string' &&
+    typeof s.rev === 'number' &&
+    (s.hostColor === 'w' || s.hostColor === 'b') &&
+    Array.isArray(s.moves) &&
+    s.moves.every((m) => typeof m === 'string' && UCI_RE.test(m))
+  );
+}
