@@ -1,8 +1,8 @@
 // Host / guest / local sessions on top of the pure reducer. Transport-agnostic:
 // anything that can deliver ordered JSON messages implements `Link`.
 import {
-  PROTO, isAction, isMatchState, isMsg, sanitizeName, mergeOnHello, newId, reduce, roleOf,
-  type Action, type MatchState, type Msg, type Role,
+  PROTO, isAction, isMatchState, isMsg, sanitizeName, sanitizePersona, normalizeMatch, mergeOnHello, newId, reduce, roleOf,
+  type Action, type MatchState, type Msg, type Persona, type Role,
 } from './protocol';
 import { replay } from './game';
 
@@ -63,11 +63,14 @@ export class HostSession implements Session {
         if (this.link && this.link !== link) this.link.close();
         this.link = link;
         this.guestClientId = typeof m.clientId === 'string' ? m.clientId.slice(0, 40) : null;
-        let st = mergeOnHello(this.state, isMatchState(m.state) ? m.state : null);
+        let st = normalizeMatch(mergeOnHello(this.state, isMatchState(m.state) ? m.state : null));
         const name = sanitizeName(m.name);
-        if (name && st.names.guest !== name) {
-          st = { ...st, rev: st.rev + 1, names: { ...st.names, guest: name } };
-        }
+        const persona = sanitizePersona(m.persona);
+        let next = st;
+        if (name && st.names.guest !== name) next = { ...next, names: { ...next.names, guest: name } };
+        if (persona && st.personas.guest !== persona) next = { ...next, personas: { ...next.personas, guest: persona } };
+        if (next !== st) next = { ...next, rev: st.rev + 1 };
+        st = next;
         const changed = st !== this.state;
         this.state = st;
         link.send({ t: 'state', state: st });
@@ -139,6 +142,7 @@ export class GuestSession implements Session {
     private clientId: string,
     private name: string,
     private ev: SessionEvents,
+    private persona: Persona = '',
   ) {}
 
   get peerConnected() {
@@ -148,7 +152,7 @@ export class GuestSession implements Session {
   attach(link: Link) {
     this.link = link;
     this.synced = false;
-    link.send({ t: 'hello', proto: PROTO, room: this.room, clientId: this.clientId, name: this.name, state: this.state });
+    link.send({ t: 'hello', proto: PROTO, room: this.room, clientId: this.clientId, name: this.name, persona: this.persona, state: this.state });
   }
 
   detach(link: Link) {
@@ -167,7 +171,7 @@ export class GuestSession implements Session {
         const first = !this.synced;
         this.synced = true;
         const prev = this.state;
-        this.state = m.state;
+        this.state = normalizeMatch(m.state);
         if (first) this.ev.onPeer?.(true);
         if (!prev || JSON.stringify(prev) !== JSON.stringify(m.state)) this.ev.onState(m.state, false);
         if (first) this.flush();

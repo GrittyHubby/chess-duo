@@ -44,6 +44,11 @@ const PREFIX = 'chessduo-v1-';
 const HEARTBEAT_MS = 4000;
 const DEAD_AFTER_MS = 13000;
 
+/** First-attempt ICE — kept byte-for-byte identical to 1.0.2 so the working Android↔iPhone path is unchanged. */
+export const DIRECT_DIAL_MS = 15000;
+export const RELAY_DIAL_MS = 30000;
+export type IceMode = 'direct' | 'relay';
+
 export function iceServers(s: IceSettings = {}): RTCIceServer[] {
   const list: RTCIceServer[] = [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
@@ -60,6 +65,62 @@ export function iceServers(s: IceSettings = {}): RTCIceServer[] {
     });
   }
   return list;
+}
+
+/**
+ * Extra servers used only after the first, 1.0.2-identical attempt has failed.
+ * evan-brass offers TURNS on 443/TCP (no signup), which is what Android Chrome often needs
+ * when mDNS .local host candidates can't be resolved and UDP TURN is blocked.
+ */
+export function fallbackIceServers(s: IceSettings = {}): RTCIceServer[] {
+  return [
+    ...iceServers(s),
+    {
+      urls: [
+        'turn:turn.evan-brass.net',
+        'turn:turn.evan-brass.net?transport=tcp',
+        'turns:turn.evan-brass.net:443?transport=tcp',
+      ],
+      username: 'user',
+      credential: 'password',
+    },
+    {
+      urls: ['turn:freeturn.net:3478?transport=tcp', 'turns:freeturn.net:5349?transport=tcp'],
+      username: 'free',
+      credential: 'free',
+    },
+  ];
+}
+
+export const MSG_DIRECT_FAIL = 'Direct connection didn\'t work. Trying a relay…';
+export const MSG_RELAY_FAIL =
+  "Couldn't reach the other phone through a relay. Retry, or try turning Wi-Fi off and using cellular.";
+export const MSG_STILL_TRYING = 'Still trying to reach the other phone…';
+export const MSG_BROKER = "Can't reach the matchmaker. Check your internet and try again.";
+
+/** Pure policy for what happens when a dial times out. First attempt stays 15s / same message as 1.0.2 unless we then fall back. */
+export function afterDialTimeout(kind: { role: 'host' | 'join'; iceMode: IceMode }): {
+  nextMode: IceMode;
+  usedFallback: boolean;
+  recutPeer: boolean;
+  waitMs: number;
+  message: string;
+} {
+  if (kind.role === 'join' && kind.iceMode === 'direct') {
+    return { nextMode: 'relay', usedFallback: true, recutPeer: true, waitMs: 400, message: MSG_DIRECT_FAIL };
+  }
+  if (kind.iceMode === 'relay') {
+    return { nextMode: 'relay', usedFallback: true, recutPeer: false, waitMs: 5000, message: MSG_RELAY_FAIL };
+  }
+  return { nextMode: 'direct', usedFallback: false, recutPeer: false, waitMs: 0, message: MSG_STILL_TRYING };
+}
+
+export interface TransportDebug {
+  usedFallback: boolean;
+  iceMode: IceMode;
+  status: NetStatus;
+  detail: string;
+  route?: string;
 }
 
 /** Wraps any message pipe with a heartbeat so silent drops (iOS background, Wi-Fi switch) are noticed. */
@@ -166,7 +227,22 @@ export class PeerTransport implements Transport {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private attempt = 0;
   private dead = false;
+  /** Guest-only: first attempt is always 'direct' (1.0.2 ICE). Switches to 'relay' only after that fails. */
+  iceMode: IceMode = 'direct';
+  usedFallback = false;
+  lastStatus: NetStatus = 'starting';
+  lastDetail = '';
   constructor(private ice: IceSettings = {}) {}
+
+  debug(): TransportDebug {
+    return {
+      usedFallback: this.usedFallback,
+      iceMode: this.iceMode,
+      status: this.lastStatus,
+      detail: this.lastDetail,
+      route: this.link?.route,
+    };
+  }
 
   host(room: string, h: TransportHandlers) {
     this.mode = 'host';
@@ -181,8 +257,18 @@ export class PeerTransport implements Transport {
     this.startGuest();
   }
 
+  private status(s: NetStatus, detail?: string) {
+    this.lastStatus = s;
+    this.lastDetail = detail ?? '';
+    this.h?.onStatus(s, detail);
+  }
+
   private makePeer(id?: string): Peer {
-    const opts = { debug: 0, config: { iceServers: iceServers(this.ice) } };
+    // Host, and the guest's first attempt, use the exact 1.0.2 ICE list (or the user's custom TURN).
+    const iceServersList = this.iceMode === 'relay' ? fallbackIceServers(this.ice) : iceServers(this.ice);
+    const config: RTCConfiguration = { iceServers: iceServersList };
+    if (this.iceMode === 'relay') config.iceTransportPolicy = 'relay';
+    const opts = { debug: 0, config };
     return id ? new Peer(id, opts) : new Peer(opts);
   }
 
@@ -203,19 +289,19 @@ export class PeerTransport implements Transport {
   private startHost() {
     if (this.dead) return;
     this.resetPeer();
-    this.h!.onStatus('starting');
+    this.status('starting');
     const peer = this.makePeer(PREFIX + this.room.toLowerCase());
     this.peer = peer;
     peer.on('open', () => {
       this.attempt = 0;
-      if (!this.link?.open) this.h!.onStatus('waiting');
+      if (!this.link?.open) this.status('waiting');
     });
     peer.on('connection', (conn) => {
       conn.on('open', () => {
         const link = new PeerLink(conn);
         this.link = link;
         this.h!.onLink(link);
-        this.h!.onStatus('connected');
+        this.status('connected');
       });
     });
     peer.on('disconnected', () => {
@@ -230,14 +316,14 @@ export class PeerTransport implements Transport {
       const type = err?.type as string | undefined;
       if (type === 'unavailable-id') {
         // Our previous session (e.g. before a reload) still holds the id for a few seconds.
-        this.h!.onStatus('reconnecting', 'Reclaiming the room…');
+        this.status('reconnecting', 'Reclaiming the room…');
         this.schedule(() => this.startHost(), 3000);
       } else if (type === 'peer-unavailable') {
         /* not relevant for host */
       } else if (type === 'browser-incompatible') {
-        this.h!.onStatus('error', 'This browser does not support WebRTC.');
+        this.status('error', 'This browser does not support WebRTC.');
       } else {
-        this.h!.onStatus(navigator.onLine ? 'reconnecting' : 'offline');
+        this.status(navigator.onLine ? 'reconnecting' : 'offline', navigator.onLine ? MSG_BROKER : undefined);
         this.schedule(() => this.startHost());
       }
     });
@@ -247,7 +333,7 @@ export class PeerTransport implements Transport {
     if (this.dead) return;
     if (!this.peer || this.peer.destroyed) {
       this.resetPeer();
-      this.h!.onStatus('starting');
+      this.status(this.iceMode === 'relay' ? 'reconnecting' : 'starting', this.iceMode === 'relay' ? MSG_DIRECT_FAIL : undefined);
       const peer = this.makePeer();
       this.peer = peer;
       peer.on('open', () => this.dial());
@@ -258,12 +344,12 @@ export class PeerTransport implements Transport {
         if (peer !== this.peer) return;
         const type = err?.type as string | undefined;
         if (type === 'peer-unavailable') {
-          this.h!.onStatus('reconnecting', 'Waiting for the host phone to come online…');
+          this.status('reconnecting', 'Waiting for the host phone to come online…');
           this.schedule(() => this.dial(), 3000);
         } else if (type === 'browser-incompatible') {
-          this.h!.onStatus('error', 'This browser does not support WebRTC.');
+          this.status('error', 'This browser does not support WebRTC.');
         } else {
-          this.h!.onStatus(navigator.onLine ? 'reconnecting' : 'offline');
+          this.status(navigator.onLine ? 'reconnecting' : 'offline', navigator.onLine ? MSG_BROKER : undefined);
           this.schedule(() => {
             this.resetPeer();
             this.startGuest();
@@ -280,15 +366,26 @@ export class PeerTransport implements Transport {
       this.peer.reconnect();
       return;
     }
-    this.h!.onStatus(this.attempt ? 'reconnecting' : 'connecting');
+    this.status(this.attempt ? 'reconnecting' : 'connecting', this.iceMode === 'relay' ? MSG_DIRECT_FAIL : undefined);
+    // Handshake options are unchanged from 1.0.2; only the Peer ICE config may differ on a later attempt.
     const conn = this.peer.connect(PREFIX + this.room.toLowerCase(), { reliable: true, serialization: 'json' });
+    const timeoutMs = this.iceMode === 'relay' ? RELAY_DIAL_MS : DIRECT_DIAL_MS;
     const timeout = setTimeout(() => {
       if (!conn.open) {
         conn.close();
-        this.h!.onStatus('reconnecting', 'Still trying to reach the other phone…');
-        this.schedule(() => this.dial());
+        const next = afterDialTimeout({ role: 'join', iceMode: this.iceMode });
+        this.iceMode = next.nextMode;
+        if (next.usedFallback) this.usedFallback = true;
+        this.status('reconnecting', next.message);
+        if (next.recutPeer) {
+          this.resetPeer();
+          this.attempt = 0;
+          this.schedule(() => this.startGuest(), next.waitMs);
+        } else {
+          this.schedule(() => this.dial(), next.waitMs || backoff(this.attempt++));
+        }
       }
-    }, 15000);
+    }, timeoutMs);
     conn.on('open', () => {
       clearTimeout(timeout);
       if (this.link?.open) {
@@ -299,12 +396,12 @@ export class PeerTransport implements Transport {
       const link = new PeerLink(conn);
       this.link = link;
       this.h!.onLink(link);
-      this.h!.onStatus('connected');
+      this.status('connected');
     });
     conn.on('close', () => {
       clearTimeout(timeout);
       if (this.link && !this.link.open && !this.dead) {
-        this.h!.onStatus('reconnecting');
+        this.status('reconnecting');
         this.schedule(() => this.startGuest());
       }
     });

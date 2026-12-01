@@ -1,9 +1,10 @@
-import type { MatchState, Role } from './protocol';
-import { newId } from './protocol';
+import type { MatchState, Persona, Role } from './protocol';
+import { newId, sanitizePersona } from './protocol';
 
 export type ThemeId = 'emerald' | 'walnut' | 'midnight' | 'candy';
 export interface Settings {
   name: string;
+  persona: Persona;
   theme: ThemeId;
   sound: boolean;
   haptics: boolean;
@@ -30,6 +31,7 @@ const K = {
 
 const DEFAULTS: Settings = {
   name: '',
+  persona: '',
   theme: 'emerald',
   sound: true,
   haptics: true,
@@ -68,7 +70,9 @@ export const store = {
     return lastWriteOk;
   },
   settings(): Settings {
-    return { ...DEFAULTS, ...(read<Partial<Settings>>(K.settings) ?? {}) };
+    const raw = { ...DEFAULTS, ...(read<Partial<Settings>>(K.settings) ?? {}) };
+    raw.persona = sanitizePersona(raw.persona);
+    return raw;
   },
   saveSettings(s: Settings): boolean {
     return write(K.settings, s);

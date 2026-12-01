@@ -90,6 +90,7 @@ describe('app shell (happy-dom)', () => {
 
   it('pass & play: tap and drag moves, auto-flip, move list, captures', async () => {
     click('[data-act="local"]');
+    click('#go'); // who's-who sheet
     expect(document.querySelectorAll('.board .piece').length).toBe(32);
     tapMove('e2', 'e4', 'w');
     expect($('#moves').textContent).toContain('e4');

@@ -3,10 +3,11 @@ import { Board, pieceImg } from './board';
 import { describeOutcome, material, pgnOf, replay, sanList, type PieceSymbol, type Side } from './game';
 import {
   EMOTES, colorOf, isRoomCode, newMatch, newRoomCode, normalizeCode, otherRole, outcomeOf, roleOf, takebackPlies,
-  type Action, type MatchState, type OfferKind, type Role,
+  type Action, type MatchState, type OfferKind, type Persona, type Role,
 } from './protocol';
 import { GuestSession, HostSession, LocalSession, type Session, type SessionEvents } from './session';
 import { PeerTransport, RelayTransport, type NetLink, type NetStatus, type Transport } from './transport';
+import { playCelebration } from './celebrate';
 import { store, type Settings, type ThemeId } from './storage';
 import { buzz, play, setHaptics, setSound, unlockAudio, type Sfx } from './sound';
 import { qrSvg } from './qr';
@@ -83,6 +84,43 @@ const OFFER_NOUN: Record<OfferKind, string> = { draw: 'draw offer', takeback: 't
 
 function shareUrl(room: string) {
   return `${location.origin}${location.pathname}#join=${room}`;
+}
+
+/** Install CTA that also works on the lobby (guests arriving from a share link never see the home screen). */
+function installHint(): string {
+  if (isStandalone()) return '';
+  if (installEvt) return `<button class="btn ghost small install" data-act="install">⬇ Install app</button>`;
+  if (isIOS) return `<p class="tip">📲 Install on iPhone: tap <b>Share</b> then <b>Add to Home Screen</b>.</p>`;
+  return '';
+}
+
+function personaSeg(id: string, value: Persona): string {
+  const btn = (v: Persona, label: string) =>
+    `<button type="button" data-persona="${v}" class="${value === v ? 'on' : ''}">${label}</button>`;
+  return `<div class="field"><span>I am</span><div class="seg" id="${id}">${btn('dad', 'Dad')}${btn('', 'Skip')}${btn('kid', 'Kid')}</div></div>`;
+}
+
+function bindPersona(root: HTMLElement, id: string) {
+  root.querySelectorAll<HTMLButtonElement>(`#${id} button`).forEach((b) =>
+    b.addEventListener('click', () => {
+      settings.persona = (b.dataset.persona ?? '') as Persona;
+      store.saveSettings(settings);
+      root.querySelectorAll(`#${id} button`).forEach((x) => x.classList.toggle('on', x === b));
+    }),
+  );
+}
+
+function publishDebug() {
+  const t = transport instanceof PeerTransport ? transport.debug() : null;
+  (window as any).__chessDuoDebug = {
+    usedFallback: t?.usedFallback ?? false,
+    iceMode: t?.iceMode ?? 'direct',
+    status: t?.status ?? net,
+    detail: t?.detail ?? netDetail,
+    route: t?.route ?? link?.route,
+    view: currentView,
+    connected: !!session?.peerConnected,
+  };
 }
 
 function transportFor(): Transport {
@@ -189,7 +227,7 @@ function startHost(st: MatchState) {
 function startGuest(room: string, saved: MatchState | null) {
   teardown();
   mode = 'guest';
-  const g = new GuestSession(room, saved, store.clientId(), settings.name || 'Player', events());
+  const g = new GuestSession(room, saved, store.clientId(), settings.name || 'Player', events(), settings.persona);
   session = g;
   lastState = saved;
   store.saveOnline({ role: 'guest', room, state: saved, savedAt: Date.now() });
@@ -328,6 +366,7 @@ function showLobby() {
         <button class="btn secondary" data-act="copy">Copy</button>
       </div>
       <p class="lobby-status" id="lobby-status"></p>
+      ${installHint()}
     </main>`;
   } else {
     app.innerHTML = `
@@ -337,12 +376,14 @@ function showLobby() {
       <h2>Joining room ${esc(room)}…</h2>
       <p class="lobby-status" id="lobby-status"></p>
       <p class="muted center small">Both phones need to be online. Same Wi-Fi is fastest.</p>
+      ${installHint()}
     </main>`;
   }
   renderLobbyStatus();
 }
 
 function renderLobbyStatus() {
+  publishDebug();
   const el = document.getElementById('lobby-status');
   if (!el) return;
   const txt: Record<NetStatus, string> = {
@@ -354,7 +395,9 @@ function renderLobbyStatus() {
     offline: 'You appear to be offline.',
     error: 'Connection problem.',
   };
-  el.innerHTML = `<span class="pulse"></span> ${esc(netDetail || txt[net])}`;
+  const stuck = net === 'reconnecting' || net === 'error' || net === 'offline';
+  const retry = stuck ? ` <button class="btn small ghost" data-act="retry-net">Retry</button>` : '';
+  el.innerHTML = `<span class="pulse"></span> ${esc(netDetail || txt[net])}${retry}`;
 }
 
 function showGame() {
@@ -575,6 +618,13 @@ function showResult(st: MatchState) {
   if (currentView !== 'game') return;
   const out = outcomeOf(st);
   if (!out.over) return;
+  const reveal = () => showResultSheet(st, out);
+  if (out.reason === 'checkmate' && out.winner) playCelebration(st, out.winner, reveal);
+  else reveal();
+}
+
+function showResultSheet(st: MatchState, out: ReturnType<typeof outcomeOf>) {
+  if (currentView !== 'game' || !out.over) return;
   const me = myRole(st);
   let headline = 'Draw';
   let emoji = '🤝';
@@ -675,7 +725,8 @@ async function doAction(act: string, el?: HTMLElement) {
       return openJoin();
     case 'local': {
       const saved = store.local();
-      return startLocal(saved && !outcomeOf(saved).over ? saved : null);
+      if (saved && !outcomeOf(saved).over) return startLocal(saved);
+      return openLocal();
     }
     case 'resume-online': {
       const s = store.online();
@@ -691,6 +742,9 @@ async function doAction(act: string, el?: HTMLElement) {
     case 'install':
       installEvt?.prompt();
       installEvt = null;
+      return;
+    case 'retry-net':
+      transport?.wake();
       return;
     case 'home':
       clearPendingJoin();
@@ -809,11 +863,38 @@ function saveName(root: HTMLElement) {
   }
 }
 
+function openLocal() {
+  let white: Persona = settings.persona || '';
+  let black: Persona = white === 'dad' ? 'kid' : white === 'kid' ? 'dad' : '';
+  const row = (side: 'w' | 'b', val: Persona) =>
+    `<div class="field"><span>${side === 'w' ? 'White is' : 'Black is'}</span><div class="seg" data-side="${side}">
+      <button data-p="dad" class="${val === 'dad' ? 'on' : ''}">Dad</button>
+      <button data-p="" class="${val === '' ? 'on' : ''}">Skip</button>
+      <button data-p="kid" class="${val === 'kid' ? 'on' : ''}">Kid</button>
+    </div></div>`;
+  const s = sheet(`<h2>Pass &amp; play</h2>${row('w', white)}${row('b', black)}
+    <button class="btn primary big" id="go">Start</button>`);
+  s.el.querySelectorAll<HTMLButtonElement>('.seg button').forEach((b) =>
+    b.addEventListener('click', () => {
+      const side = (b.parentElement as HTMLElement).dataset.side;
+      const v = (b.dataset.p ?? '') as Persona;
+      if (side === 'w') white = v; else black = v;
+      b.parentElement!.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+    }),
+  );
+  s.el.querySelector<HTMLButtonElement>('#go')!.onclick = () => {
+    s.close();
+    resultShownFor = '';
+    startLocal(newMatch({ room: '', hostColor: 'w', hostName: 'White', guestName: 'Black', hostPersona: white, guestPersona: black }));
+  };
+}
+
 function openCreate() {
   let color: 'w' | 'b' | 'r' = 'w';
   const s = sheet(`
     <h2>New online game</h2>
     ${nameField()}
+    ${personaSeg('p-seg', settings.persona)}
     <div class="field"><span>You play</span>
       <div class="seg" id="seg">
         <button data-c="w" class="on"><img src="${pieceImg('w', 'k')}" alt="">White</button>
@@ -821,6 +902,7 @@ function openCreate() {
         <button data-c="b"><img src="${pieceImg('b', 'k')}" alt="">Black</button>
       </div></div>
     <button class="btn primary big" id="go">Create room</button>`);
+  bindPersona(s.el, 'p-seg');
   s.el.querySelectorAll<HTMLButtonElement>('#seg button').forEach((b) =>
     b.addEventListener('click', () => {
       color = b.dataset.c as typeof color;
@@ -832,7 +914,7 @@ function openCreate() {
     const hostColor: Side = color === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : color;
     s.close();
     resultShownFor = '';
-    startHost(newMatch({ room: newRoomCode(), hostColor, hostName: settings.name || 'Host' }));
+    startHost(newMatch({ room: newRoomCode(), hostColor, hostName: settings.name || 'Host', hostPersona: settings.persona }));
   };
 }
 
@@ -842,6 +924,7 @@ function openJoin(prefill = '') {
     `
     <h2>Join a game</h2>
     ${nameField()}
+    ${personaSeg('p-seg', settings.persona)}
     <label class="field"><span>Room code</span>
       <input id="f-code" class="code-input" maxlength="8" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" inputmode="text" placeholder="ABCDE" value="${esc(prefill)}"></label>
     <div class="row gap">
@@ -856,6 +939,7 @@ function openJoin(prefill = '') {
       },
     },
   );
+  bindPersona(s.el, 'p-seg');
   const input = s.el.querySelector<HTMLInputElement>('#f-code')!;
   input.addEventListener('input', () => {
     const p = input.selectionStart;
@@ -964,6 +1048,7 @@ function openSettings() {
     `
     <h2>Settings</h2>
     ${nameField()}
+    ${personaSeg('p-seg', settings.persona)}
     <div class="field"><span>Board theme</span>
       <div class="themes">${THEMES.map(
         (t) => `<button data-theme="${t.id}" class="${settings.theme === t.id ? 'on' : ''}" aria-label="${t.name}">
@@ -987,12 +1072,13 @@ function openSettings() {
         s.el.querySelectorAll<HTMLInputElement>('[data-t]').forEach((i) => ((settings as any)[i.dataset.t!] = i.value.trim()));
         store.saveSettings(settings);
         const st = session?.state;
-        if (st && mode !== 'local' && settings.name && st.names[mode === 'guest' ? 'guest' : 'host'] !== settings.name)
-          session?.act({ a: 'name', name: settings.name });
+        if (st && mode && mode !== 'local')
+          session?.act({ a: 'name', name: settings.name, persona: settings.persona });
         renderGame();
       },
     },
   );
+  bindPersona(s.el, 'p-seg');
   s.el.querySelectorAll<HTMLButtonElement>('[data-theme]').forEach((b) =>
     b.addEventListener('click', () => {
       settings.theme = b.dataset.theme as ThemeId;

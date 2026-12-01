@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.3 — 2026-12-01 (Android-to-Android joins, texture, checkmate party)
+
+**Android-to-Android joins stuck on "not connecting to the other phone"**
+- Best evidence: two Chrome browsers hide LAN addresses as mDNS `.local` names that Android often cannot resolve. iPhone Safari typically still advertises real LAN IPs, which is why Android↔iPhone on the same Wi-Fi worked and two Androids did not. STUN hairpinning on a home router is unreliable, so they needed a TURN relay. The 1.0.2 default TURN (freeturn.net) often does not complete a TLS allocation, and the first dial gave up after 15 seconds with only "Still trying to reach the other phone…".
+- **The working Android↔iPhone path is unchanged.** The first connection attempt still uses the exact 1.0.2 ICE list, PeerJS handshake (`reliable` + `json`) and 15-second timer. A relay is tried only after that attempt fails, and only on the guest phone (the host keeps listening with the same Peer). Fallback ICE adds evan-brass TURNS on 443/TCP (no signup) and an explicit TCP try of freeturn, with `iceTransportPolicy: 'relay'` and a 30-second timer.
+- Clearer later-attempt messages: "Direct connection didn't work. Trying a relay…", then "Couldn't reach the other phone through a relay. Retry, or try turning Wi-Fi off and using cellular." A Retry button appears when the lobby is stuck. Broker failures say the matchmaker could not be reached.
+- Tests: `test/connect.test.ts` freezes the 1.0.2 ICE list and the fallback policy. Playwright `e2e/chrome-webkit-path.spec.ts` launches Chromium (local IPs visible, like Safari on a LAN) as host and WebKit as guest, asserts they connect on the **direct** path (`usedFallback === false`) and that e2e4 appears on both boards.
+
+**Board texture**
+- Subtle wood-grain / varnish shading on light and dark squares (CSS only). Pieces get a soft highlight and shadow. The 64-square color test still passes (a1/h8 dark, h1/a8 light in both orientations).
+
+**Checkmate celebration**
+- After checkmate, a short original CSS/SVG "Dad wins" or "Kid wins" overlay (the winner dominating). Each player picks Dad / Kid / Skip on create, join, settings, or pass-and-play; it's saved in localStorage and sent in the hello handshake (`persona`). If roles are missing or both the same, a generic checkmate trophy plays. Both phones show the winner's animation. Tap to skip; `prefers-reduced-motion` jumps to the result sheet.
+
+**Install from an invite link**
+- The `#join=` hash is still stripped (and stashed) before install, so iOS Add to Home Screen and the Android install prompt get the clean app URL (`start_url` / SW scope `./`). The lobby now also shows the install / Add to Home Screen hint, since guests arriving from a link never see the home screen.
+
+
 ## 1.0.2 — 2026-12-01 (outside review claims checked)
 
 An outside review (written against a different, earlier build) raised four claims. Each was checked against this code:

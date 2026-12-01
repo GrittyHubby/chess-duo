@@ -4,6 +4,10 @@ import { Chess, replay, ruleOutcome, tryMove, UCI_RE, type Outcome, type Side, t
 export const PROTO = 1;
 export type Role = 'host' | 'guest';
 export type OfferKind = 'draw' | 'takeback' | 'rematch';
+export type Persona = 'dad' | 'kid' | '';
+export function sanitizePersona(x: unknown): Persona {
+  return x === 'dad' || x === 'kid' ? x : '';
+}
 
 export interface Note {
   rev: number;
@@ -23,6 +27,7 @@ export interface MatchState {
   ended: null | { reason: 'resign' | 'agreement'; winner: Side | null };
   offer: null | { kind: OfferKind; by: Role };
   names: { host: string; guest: string };
+  personas: { host: Persona; guest: Persona };
   score: { host: number; guest: number }; // running match score (draw = 0.5 each)
   note: Note | null;
 }
@@ -33,10 +38,10 @@ export type Action =
   | { a: 'offer'; gameId: string; kind: OfferKind }
   | { a: 'answer'; gameId: string; kind: OfferKind; accept: boolean }
   | { a: 'cancel'; gameId: string; kind: OfferKind }
-  | { a: 'name'; name: string };
+  | { a: 'name'; name: string; persona?: Persona };
 
 export type Msg =
-  | { t: 'hello'; proto: number; room: string; clientId: string; name: string; state: MatchState | null }
+  | { t: 'hello'; proto: number; room: string; clientId: string; name: string; persona?: Persona; state: MatchState | null }
   | { t: 'state'; state: MatchState }
   | { t: 'act'; act: Action }
   | { t: 'emote'; e: string }
@@ -59,7 +64,7 @@ export function isAction(x: unknown): x is Action {
   const a = x as Record<string, unknown>;
   switch (a.a) {
     case 'name':
-      return isStr(a.name);
+      return isStr(a.name) && (a.persona === undefined || a.persona === '' || a.persona === 'dad' || a.persona === 'kid');
     case 'move':
       return isStr(a.gameId) && Number.isInteger(a.ply) && (a.ply as number) >= 0 && isStr(a.uci) && UCI_RE.test(a.uci);
     case 'resign':
@@ -108,7 +113,7 @@ export function isRoomCode(s: string): boolean {
   return new RegExp(`^[${CODE_ALPHABET}]{4,8}$`).test(s);
 }
 
-export function newMatch(opts: { room: string; hostColor: Side; hostName?: string; guestName?: string; gameId?: string }): MatchState {
+export function newMatch(opts: { room: string; hostColor: Side; hostName?: string; guestName?: string; hostPersona?: Persona; guestPersona?: Persona; gameId?: string }): MatchState {
   return {
     v: 1,
     room: opts.room,
@@ -120,6 +125,7 @@ export function newMatch(opts: { room: string; hostColor: Side; hostName?: strin
     ended: null,
     offer: null,
     names: { host: opts.hostName ?? '', guest: opts.guestName ?? '' },
+    personas: { host: sanitizePersona(opts.hostPersona), guest: sanitizePersona(opts.guestPersona) },
     score: { host: 0, guest: 0 },
     note: null,
   };
@@ -177,8 +183,10 @@ export function reduce(st: MatchState, act: Action, by: Role, opts: ReduceOpts =
   if (!isAction(act)) return fail('bad-action');
   if (act.a === 'name') {
     const name = sanitizeName(act.name);
-    if (st.names[by] === name) return { state: st, ok: true };
-    return { state: bump({ ...st, names: { ...st.names, [by]: name } }, null, by), ok: true };
+    const personas = st.personas ?? { host: '' as const, guest: '' as const };
+    const persona = act.persona !== undefined ? sanitizePersona(act.persona) : personas[by];
+    if (st.names[by] === name && personas[by] === persona) return { state: st, ok: true };
+    return { state: bump({ ...st, names: { ...st.names, [by]: name }, personas: { ...personas, [by]: persona } }, null, by), ok: true };
   }
   if (act.gameId !== st.gameId) return fail('stale-game');
   const chess = replay(st.moves);
@@ -315,4 +323,25 @@ export function isMatchState(x: unknown): x is MatchState {
     (s.offer === null || (OFFER_KINDS.includes(s.offer?.kind) && (s.offer?.by === 'host' || s.offer?.by === 'guest'))) &&
     (s.ended === null || ((s.ended?.reason === 'resign' || s.ended?.reason === 'agreement') && [null, 'w', 'b'].includes(s.ended?.winner)))
   );
+}
+
+/** Who's-who for the checkmate party. Same role on both sides, or missing roles → generic. */
+export function celebrationKind(st: MatchState, winner: Side | null): 'dad' | 'kid' | 'generic' {
+  if (!winner) return 'generic';
+  const personas = st.personas ?? { host: '' as Persona, guest: '' as Persona };
+  const w = personas[roleOf(st, winner)];
+  const l = personas[roleOf(st, other(winner))];
+  if ((w === 'dad' || w === 'kid') && w !== l) return w;
+  return 'generic';
+}
+
+/** Fill fields added after 1.0.2 so a saved or peer state never crashes the UI. */
+export function normalizeMatch(s: MatchState): MatchState {
+  return {
+    ...s,
+    personas: {
+      host: sanitizePersona(s.personas?.host),
+      guest: sanitizePersona(s.personas?.guest),
+    },
+  };
 }
