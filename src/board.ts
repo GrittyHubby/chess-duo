@@ -97,8 +97,19 @@ export class Board {
     this.paintSquares();
   }
 
+  private rendered = false;
+
+  /** Re-draw pieces from the current position (e.g. after a rejected drop). */
+  refresh() {
+    this.skipAnim = false;
+    this.closePromo();
+    this.clearSelection();
+    this.renderPieces(false);
+  }
+
   set(view: BoardView) {
-    const posChanged = view.fen !== this.view.fen;
+    const posChanged = view.fen !== this.view.fen || !this.rendered;
+    this.rendered = true;
     this.view = view;
     this.chess = new Chess(view.fen);
     if (posChanged || !view.movable || (this.selected && this.chess.get(this.selected)?.color !== view.movable)) {

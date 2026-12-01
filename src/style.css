@@ -215,6 +215,8 @@ h1 { font-size: 2.6rem; margin: 0; letter-spacing: -0.02em; }
 .promo-btn { aspect-ratio: 1; width: 100%; background-size: 88%; background-position: center; background-repeat: no-repeat; }
 .promo-btn:active, .promo-btn:hover { background-color: #ece6ff; }
 
+.status-slot { min-height: 54px; display: flex; flex-direction: column; justify-content: center; }
+.status[hidden] { display: none; }
 .status { text-align: center; font-weight: 700; font-size: 1.05rem; min-height: 26px; display: flex; flex-direction: column; justify-content: center; }
 .status small { font-weight: 500; color: var(--muted); font-size: 0.8rem; }
 .status.mine { color: #c4b5fd; }

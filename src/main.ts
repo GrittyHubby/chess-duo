@@ -29,6 +29,8 @@ let manualFlip = false;
 let installEvt: any = null;
 let wakeLock: any = null;
 let everConnected = false;
+let flipTimer: ReturnType<typeof setTimeout> | undefined;
+let areaObserver: ResizeObserver | null = null;
 
 const app = $('#app');
 const board = new Board({
@@ -120,6 +122,7 @@ function events(): SessionEvents {
       renderGame();
     },
     onReject: (r) => {
+      board.refresh();
       if (r === 'not-your-turn') toast('Not your turn yet');
       else if (r === 'offer-pending') toast('There is already an open offer');
       play('illegal');
@@ -356,12 +359,14 @@ function showGame() {
     <section class="player opp" id="p-opp"></section>
     <div class="board-area" id="board-area"><div class="board-box" id="board-box"></div></div>
     <section class="player me" id="p-me"></section>
-    <div class="status" id="status" aria-live="polite"></div>
-    <div class="offer" id="offer"></div>
+    <div class="status-slot"><div class="status" id="status" aria-live="polite"></div><div class="offer" id="offer"></div></div>
     <div class="moves" id="moves"></div>
     <nav class="actions" id="actions"></nav>
   </main>`;
   $('#board-box').appendChild(board.el);
+  areaObserver?.disconnect();
+  areaObserver = new ResizeObserver(() => fitBoard());
+  areaObserver.observe($('#board-area'));
   fitBoard();
   renderGame(false);
   if (mode !== 'local') requestWake();
@@ -375,7 +380,6 @@ function fitBoard() {
   const size = Math.floor(Math.min(r.width, r.height) / 8) * 8;
   box.style.width = box.style.height = `${Math.max(size, 160)}px`;
 }
-new ResizeObserver(() => fitBoard()).observe(document.documentElement);
 addEventListener('resize', fitBoard);
 
 function capturedHtml(pieces: PieceSymbol[], color: Side, adv: number) {
@@ -413,9 +417,11 @@ function renderGame(animate = false) {
   if (mode === 'local') bottom = settings.autoFlip ? chess.turn() : 'w';
   else bottom = myColor;
   if (manualFlip) bottom = bottom === 'w' ? 'b' : 'w';
-  const flipNow = () => board.setOrientation(bottom);
-  if (mode === 'local' && animate && settings.autoFlip) setTimeout(flipNow, 520);
-  else flipNow();
+  // Pass & play: let the move land, then turn the board to the next player.
+  if (mode === 'local' && animate && settings.autoFlip && board.getOrientation() !== bottom) {
+    clearTimeout(flipTimer);
+    flipTimer = setTimeout(() => renderGame(false), 560);
+  } else board.setOrientation(bottom);
 
   const hist = chess.history({ verbose: true });
   const last = hist.at(-1);
@@ -499,6 +505,7 @@ function renderGame(animate = false) {
         <button class="btn small ghost" data-act="answer" data-accept="0">Decline</button></div>`;
     }
   } else offerEl.innerHTML = '';
+  stEl.hidden = !!st.offer;
 
   // move list
   const sans = hist.map((m) => m.san);
