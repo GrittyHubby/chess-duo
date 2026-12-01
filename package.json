@@ -1,0 +1,27 @@
+{
+  "name": "chess-duo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Two-player chess PWA: play phone-to-phone over WebRTC or pass-and-play offline.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "icons": "python3 scripts/make-icons.py"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "jsqr": "^1.4.0",
+    "peerjs": "^1.5.5",
+    "qrcode-generator": "^2.0.4"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  }
+}
