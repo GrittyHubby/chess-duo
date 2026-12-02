@@ -88,7 +88,7 @@ button:disabled { opacity: 0.38; cursor: default; }
 .hero { text-align: center; margin-bottom: 8px; }
 .wordmark {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, max-content) auto;
   align-items: center;
   justify-content: center;
   column-gap: 0.22em;
@@ -109,7 +109,7 @@ button:disabled { opacity: 0.38; cursor: default; }
   color: transparent;
   text-wrap: balance;
 }
-.wordmark-text .nl { white-space: nowrap; }
+.wordmark-text .nl { display: block; white-space: nowrap; }
 .wordmark .rook {
   width: 2.25em;
   height: 2.25em;

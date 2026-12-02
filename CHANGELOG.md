@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1 — 2026-12-01
+
+- Home wordmark: the middle grid column is now `max-content` instead of `1fr`, and the second title line is a block so that width is the two-line title rather than a single long line. The bookend rooks stay tight against the title on a wide desktop instead of drifting to the edges of the 520px home column. The two-line phone wrap at 320–412px is unchanged. Connection / ICE code was not changed.
+
 ## 1.1.0 — 2026-12-01 (special edition)
 
 - Retitled **Daddy's Amazing Chess App** everywhere people see the name (page title, home screen, in-app About and share text, PGN event, README). The home-screen label is **Daddy's Chess** (`short_name` in the manifest, and `apple-mobile-web-app-title`, so it fits under the icon).
