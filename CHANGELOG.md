@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 — 2026-12-01 (special edition)
+
+- Retitled **Daddy's Amazing Chess App** everywhere people see the name (page title, home screen, in-app About and share text, PGN event, README). The home-screen label is **Daddy's Chess** (`short_name` in the manifest, and `apple-mobile-web-app-title`, so it fits under the icon).
+- Home wordmark: a large white rook and a large black rook (the app's own cburnett pieces) bookend the title, about 2× the title's font size. On a narrow phone the title may wrap to two lines between the rooks; the rooks do not shrink below the text size.
+- Connection / ICE code was not changed.
+- An already-installed home-screen icon may keep the old name until it is removed and added again (especially on iOS).
+
+
 ## 1.0.3 — 2026-12-01 (Android-to-Android joins, texture, checkmate party)
 
 **Android-to-Android joins stuck on "not connecting to the other phone"**

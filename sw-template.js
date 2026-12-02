@@ -1,4 +1,4 @@
-/* Chess Duo service worker — generated at build time (see vite.config.ts). */
+/* Daddy's Amazing Chess App service worker — generated at build time (see vite.config.ts). */
 const VERSION = '__VERSION__';
 // CacheStorage is shared by the whole origin (e.g. every project on <user>.github.io), so
 // cache names carry this worker's exact scope and cleanup only touches this scope's caches.

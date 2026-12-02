@@ -1,4 +1,6 @@
-# Chess Duo ♞♞
+# Daddy's Amazing Chess App ♞♞
+
+Special edition of the two-player chess PWA (the repo and site path remain `chess-duo`).
 
 A two-player chess app for two phones. One phone creates a game, the other joins by code, link or QR,
 and moves go straight between the phones over WebRTC. It's an installable PWA (Android Chrome and

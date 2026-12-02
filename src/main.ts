@@ -14,6 +14,7 @@ import { qrSvg } from './qr';
 import { codeFromText, startScan, type ScanHandle } from './scanner';
 import { clearPendingJoin, pendingJoin, registerServiceWorker, stashPendingJoin } from './pwa';
 import { $, closeAllSheets, confirmSheet, esc, sheet, toast } from './ui';
+import { APP_NAME, APP_SHORT_NAME } from './brand';
 
 // ------------------------------------------------------------------ state
 type Mode = 'host' | 'guest' | 'local';
@@ -319,10 +320,11 @@ function showHome() {
   app.innerHTML = `
   <main class="home">
     <div class="hero">
-      <div class="logo" aria-hidden="true">
-        <img src="${pieceImg('w', 'n')}" alt="" class="kn kw"><img src="${pieceImg('b', 'n')}" alt="" class="kn kb">
-      </div>
-      <h1>Chess <span class="grad">Duo</span></h1>
+      <h1 class="wordmark" aria-label="${esc(APP_NAME)}">
+        <img class="rook" src="${pieceImg('w', 'r')}" alt="" aria-hidden="true">
+        <span class="wordmark-text">Daddy's&nbsp;Amazing <span class="nl">Chess App</span></span>
+        <img class="rook" src="${pieceImg('b', 'r')}" alt="" aria-hidden="true">
+      </h1>
       <p class="tag">Phone to phone. No accounts. Just chess.</p>
     </div>
     ${
@@ -662,14 +664,14 @@ async function sharePgn(st: MatchState) {
   const out = outcomeOf(st);
   const w = roleOf(st, 'w');
   const pgn = pgnOf(st.moves, {
-    Event: 'Chess Duo',
+    Event: APP_NAME,
     Date: new Date().toISOString().slice(0, 10).replace(/-/g, '.'),
     White: nameOf(st, w),
     Black: nameOf(st, otherRole(w)),
     Result: out.over ? (out.winner === 'w' ? '1-0' : out.winner === 'b' ? '0-1' : '1/2-1/2') : '*',
   });
   try {
-    if (navigator.share) await navigator.share({ title: 'Chess Duo game', text: pgn });
+    if (navigator.share) await navigator.share({ title: APP_NAME, text: pgn });
     else {
       await navigator.clipboard.writeText(pgn);
       toast('PGN copied');
@@ -769,7 +771,7 @@ async function doAction(act: string, el?: HTMLElement) {
       const url = shareUrl(room);
       if (act === 'share' && navigator.share) {
         try {
-          await navigator.share({ title: 'Chess Duo', text: `Play chess with me! Room code ${room}`, url });
+          await navigator.share({ title: APP_NAME, text: `Play chess with me on ${APP_NAME}! Room code ${room}`, url });
         } catch {
           /* cancelled */
         }
@@ -977,7 +979,7 @@ function openJoin(prefill = '') {
           buzz('notify');
           box.hidden = true;
           go();
-        } else toast('That QR is not a Chess Duo room');
+        } else toast(`That QR is not a ${APP_SHORT_NAME} room`);
       },
       (msg) => {
         s.el.querySelector('#scan-msg')!.textContent = msg;
@@ -1100,7 +1102,7 @@ function openSettings() {
 
 function openAbout() {
   sheet(
-    `<h2>Chess Duo <small class="muted">v${__APP_VERSION__}</small></h2>
+    `<h2>${esc(APP_NAME)} <small class="muted">v${__APP_VERSION__}</small></h2>
     <p>Two phones, one game. Moves travel directly between the phones over WebRTC; a free public matchmaker (PeerJS) just introduces them.</p>
     <p class="muted small"><b>Privacy:</b> no accounts, no ads, no analytics. Names and games are stored only on your phones.</p>
     <p class="muted small"><b>Credits:</b> chess pieces by Colin M.L. Burnett (“cburnett”), via Wikimedia Commons / lichess, used under the BSD license (triple-licensed GFDL/BSD/GPL). Rules by chess.js (BSD-2-Clause). Networking by PeerJS (MIT). QR by qrcode-generator (MIT) and jsQR (Apache-2.0).</p>

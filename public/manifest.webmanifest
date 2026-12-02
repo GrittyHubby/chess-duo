@@ -1,7 +1,7 @@
 {
-  "name": "Chess Duo",
-  "short_name": "Chess Duo",
-  "description": "Two-player chess, phone to phone. No accounts.",
+  "name": "Daddy's Amazing Chess App",
+  "short_name": "Daddy's Chess",
+  "description": "Daddy's Amazing Chess App — two-player chess, phone to phone. No accounts.",
   "id": "./",
   "start_url": "./",
   "scope": "./",
