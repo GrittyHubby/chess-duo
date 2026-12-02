@@ -79,13 +79,17 @@ beforeAll(async () => {
     return { left: 0, top: 0, width: 800, height: 800, right: 800, bottom: 800, x: 0, y: 0, toJSON() {} } as DOMRect;
   };
   localStorage.clear();
+  localStorage.setItem('chessduo.family.v1', JSON.stringify({ me: 'dad' })); // already picked who they are
   await import('../src/main');
 });
 
 describe('app shell (happy-dom)', () => {
   it('renders the home screen', () => {
-    expect(document.body.textContent).toContain('Create online game');
+    expect(document.body.textContent).toContain('Play Mom');
     expect(document.body.textContent).toContain('Pass & play');
+    // the old room-code flow is hidden until asked for
+    expect(document.body.textContent).not.toContain('Create online game');
+    expect(document.body.textContent).toContain('Other ways to join');
   });
 
   it('pass & play: tap and drag moves, auto-flip, move list, captures', async () => {
@@ -129,6 +133,7 @@ describe('app shell (happy-dom)', () => {
   it('online: create a room shows code, QR and waiting status', async () => {
     document.querySelectorAll('.sheet-back').forEach((n) => n.remove());
     click('[data-act="home"]');
+    click('[data-act="more-ways"]'); // Other ways to join
     click('[data-act="create"]');
     (document.querySelector('#f-name') as HTMLInputElement).value = 'Dad';
     click('#go');

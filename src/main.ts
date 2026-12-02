@@ -2,8 +2,8 @@ import './style.css';
 import { Board, pieceImg } from './board';
 import { describeOutcome, material, pgnOf, replay, sanList, type PieceSymbol, type Side } from './game';
 import {
-  EMOTES, colorOf, isRoomCode, newMatch, newRoomCode, normalizeCode, otherRole, outcomeOf, roleOf, takebackPlies,
-  type Action, type MatchState, type OfferKind, type Persona, type Role,
+  CHAT_KEEP, EMOTES, colorOf, isRoomCode, newMatch, newRoomCode, normalizeCode, otherRole, outcomeOf, roleOf, takebackPlies, swapRoles, taunts,
+  type Action, type ChatLine, type MatchState, type OfferKind, type Persona, type Role,
 } from './protocol';
 import { GuestSession, HostSession, LocalSession, type Session, type SessionEvents } from './session';
 import { PeerTransport, RelayTransport, type NetLink, type NetStatus, type Transport } from './transport';
@@ -13,8 +13,9 @@ import { buzz, play, setHaptics, setSound, unlockAudio, type Sfx } from './sound
 import { qrSvg } from './qr';
 import { codeFromText, startScan, type ScanHandle } from './scanner';
 import { clearPendingJoin, pendingJoin, registerServiceWorker, stashPendingJoin } from './pwa';
-import { $, closeAllSheets, confirmSheet, esc, sheet, toast } from './ui';
-import { APP_NAME, APP_SHORT_NAME } from './brand';
+import { $, closeAllSheets, confirmSheet, esc, sheet, toast, type SheetHandle } from './ui';
+import { APP_NAME, APP_SHORT_NAME, CODES_VISIBLE_BY_DEFAULT } from './brand';
+import { PEOPLE, isPersonId, pairRoom, personFromHash, personOf, playLink, type PersonId } from './family';
 
 // ------------------------------------------------------------------ state
 type Mode = 'host' | 'guest' | 'local';
@@ -34,6 +35,17 @@ let wakeLock: any = null;
 let everConnected = false;
 let flipTimer: ReturnType<typeof setTimeout> | undefined;
 let areaObserver: ResizeObserver | null = null;
+// family play (no room codes): who this phone is, and who the current game is against
+let profile = store.family();
+let fam: { me: PersonId; other: PersonId; room: string } | null = null;
+let pendingPlay: PersonId | null = null;
+let codesOpen = CODES_VISIBLE_BY_DEFAULT;
+const labelOf = (id: PersonId): string => profile.names[id] || personOf(id).label;
+// chat (online games only). The transcript is saved per room beside the saved game.
+let chatLines: ChatLine[] = [];
+let chatUnread = 0;
+let chatSheet: SheetHandle | null = null;
+let chatAppend: ((l: ChatLine) => void) | null = null;
 
 const app = $('#app');
 const board = new Board({
@@ -76,6 +88,7 @@ function myRole(st: MatchState): Role {
 }
 function nameOf(st: MatchState, r: Role): string {
   if (mode === 'local') return colorOf(st, r) === 'w' ? 'White' : 'Black';
+  if (fam) return labelOf(r === myRole(st) ? fam.me : fam.other); // family phones use their own labels
   const n = st.names[r];
   if (n) return n;
   return r === myRole(st) ? 'You' : 'Opponent';
@@ -133,7 +146,7 @@ let saveWarned = false;
 function persist(st: MatchState) {
   let ok = true;
   if (mode === 'local') ok = store.saveLocal(st);
-  else if (mode) ok = store.saveOnline({ role: mode, room: st.room, state: st, savedAt: Date.now() });
+  else if (mode) ok = store.saveOnline({ role: mode, room: st.room, state: st, savedAt: Date.now(), ...(fam ? { peer: fam.other } : {}) });
   if (!ok && !saveWarned) {
     saveWarned = true; // say it once, and keep it on screen long enough to read
     toast("⚠️ This phone can't save the game (private browsing or storage full). Keep the app open until the game ends.", { ms: 9000 });
@@ -141,6 +154,10 @@ function persist(st: MatchState) {
 }
 
 function teardown() {
+  fam = null;
+  chatSheet?.close();
+  chatLines = [];
+  chatUnread = 0;
   transport?.destroy();
   transport = null;
   session = null;
@@ -157,6 +174,7 @@ function events(): SessionEvents {
   return {
     onState: (st, local) => onState(st, local),
     onEmote: (e) => showEmote('opp', e),
+    onChat: (t) => onChatIn(t),
     onPeer: (up) => {
       if (up && mode === 'guest') clearPendingJoin(); // the share-link join is done
       if (up && !everConnected) {
@@ -185,8 +203,8 @@ function events(): SessionEvents {
   };
 }
 
-function wireTransport(room: string, as: 'host' | 'join') {
-  transport = transportFor();
+function wireTransport(room: string, as: 'host' | 'join' | 'auto') {
+  transport = as === 'auto' ? new PeerTransport({ turnUrl: settings.turnUrl.trim(), turnUser: settings.turnUser, turnPass: settings.turnPass }) : transportFor();
   const handlers = {
     onLink: (l: NetLink) => {
       link = l;
@@ -211,11 +229,106 @@ function wireTransport(room: string, as: 'host' | 'join') {
     },
   };
   if (as === 'host') transport.host(room, handlers);
+  else if (as === 'auto') transport.auto!(room, { ...handlers, onRole: famAdopt });
   else transport.join(room, handlers);
+}
+
+// ------------------------------------------------------------------ family play
+function flipRole(r: Role): Role {
+  return r === 'host' ? 'guest' : 'host';
+}
+
+/** Open the game against `other`: no code, the phones meet at a fixed id and sort out host/guest themselves. */
+function startFamily(other: PersonId) {
+  const me = profile.me;
+  if (!me || me === other) return showHome();
+  teardown();
+  fam = { me, other, room: pairRoom(me, other) };
+  resultShownFor = '';
+  wireTransport(fam.room, 'auto');
+  showLobby();
+}
+
+/** The transport decided our seat (and may change its mind if the other phone vanishes for good). */
+function famAdopt(role: Role) {
+  if (!fam || mode === role) return;
+  const first = mode === null;
+  const prev = session?.state ?? null;
+  // Keep the game across a seat change: same moves, same people, just viewed from the other seat.
+  let base: MatchState | null = prev && !first ? swapRoles(prev) : null;
+  if (first) {
+    const saved = store.online();
+    if (saved?.state && saved.room === fam.room && !outcomeOf(saved.state).over) base = saved.role === role ? saved.state : swapRoles(saved.state);
+    loadChat(fam.room, role);
+  } else {
+    chatLines = chatLines.map((l) => ({ ...l, from: flipRole(l.from) }));
+  }
+  mode = role;
+  const me = fam.me;
+  if (role === 'host') {
+    const st =
+      base ??
+      newMatch({ room: fam.room, hostColor: Math.random() < 0.5 ? 'w' : 'b', hostName: labelOf(me), hostPersona: personOf(me).persona });
+    session = new HostSession(st, events());
+  } else {
+    session = new GuestSession(fam.room, base, store.clientId(), labelOf(me), events(), personOf(me).persona);
+  }
+  lastState = session.state;
+  if (session.state) persist(session.state);
+  persistChat();
+  const st = session.state;
+  if (currentView === 'game' || (st && (st.moves.length || st.names.guest || st.gameNo > 1))) showGame();
+  else showLobby();
+}
+
+function showPicker() {
+  currentView = 'home';
+  releaseWake();
+  app.innerHTML = `
+  <main class="home picker">
+    <div class="hero">
+      <h1 class="who-title">Who are you?</h1>
+      <p class="tag">Pick once. This phone remembers.</p>
+    </div>
+    <div class="stack">
+      ${PEOPLE.map((p) => `<button class="btn primary big" data-act="iam" data-who="${p.id}">${esc(labelOf(p.id))}</button>`).join('')}
+    </div>
+    <p class="home-links"><button class="linkbtn" data-act="rename">Edit names</button></p>
+  </main>`;
+}
+
+function openRename() {
+  const s = sheet(`
+    <h2>Names on this phone</h2>
+    <p class="muted small">Only changes what this phone shows. Everyone keeps their own seat.</p>
+    ${PEOPLE.map((p) => `<label class="field"><span>${esc(p.label)} (default)</span><input data-who="${p.id}" maxlength="20" value="${esc(labelOf(p.id))}"></label>`).join('')}
+    <button class="btn primary big" id="go">Save</button>`);
+  s.el.querySelector<HTMLButtonElement>('#go')!.onclick = () => {
+    const names = { ...profile.names };
+    s.el.querySelectorAll<HTMLInputElement>('input[data-who]').forEach((i) => {
+      const id = i.dataset.who as PersonId;
+      names[id] = i.value.trim() || personOf(id).label;
+    });
+    profile = { ...profile, names };
+    store.saveFamily(profile);
+    s.close();
+    if (!profile.me) showPicker();
+    else showHome();
+  };
+}
+
+function resumeSaved(saved: NonNullable<ReturnType<typeof store.online>>) {
+  if (saved.peer) {
+    if (profile.me && saved.room === pairRoom(profile.me, saved.peer)) return startFamily(saved.peer);
+    return showHome();
+  }
+  if (saved.role === 'host' && saved.state) startHost(saved.state);
+  else startGuest(saved.room, saved.state);
 }
 
 function startHost(st: MatchState) {
   teardown();
+  loadChat(st.room, 'host');
   mode = 'host';
   session = new HostSession(st, events());
   lastState = st;
@@ -227,6 +340,7 @@ function startHost(st: MatchState) {
 
 function startGuest(room: string, saved: MatchState | null) {
   teardown();
+  loadChat(room, 'guest');
   mode = 'guest';
   const g = new GuestSession(room, saved, store.clientId(), settings.name || 'Player', events(), settings.persona);
   session = g;
@@ -311,8 +425,10 @@ let currentView: 'home' | 'lobby' | 'game' = 'home';
 let scanHandle: ScanHandle | null = null;
 
 function showHome() {
+  if (!profile.me) return showPicker();
   currentView = 'home';
   releaseWake();
+  const me = profile.me;
   const saved = store.online();
   const local = store.local();
   const savedOut = saved?.state ? outcomeOf(saved.state) : null;
@@ -325,21 +441,34 @@ function showHome() {
         <span class="wordmark-text">Daddy's&nbsp;Amazing <span class="nl">Chess App</span></span>
         <img class="rook" src="${pieceImg('b', 'r')}" alt="" aria-hidden="true">
       </h1>
-      <p class="tag">Phone to phone. No accounts. Just chess.</p>
+      <p class="tag">Phone to phone. No codes. Just chess.</p>
     </div>
     ${
       saved
         ? `<button class="card resume" data-act="resume-online">
             <span class="dot ${savedOut?.over ? '' : 'live'}"></span>
-            <span><b>Resume online game</b><small>Room ${esc(saved.room)} · ${saved.state ? `${Math.ceil(saved.state.moves.length / 2)} moves` : 'joining'}${savedOut?.over ? ' · finished' : ''}</small></span>
+            <span><b>Resume online game</b><small>${saved.peer ? `With ${esc(labelOf(saved.peer))}` : `Room ${esc(saved.room)}`} · ${saved.state ? `${Math.ceil(saved.state.moves.length / 2)} moves` : 'joining'}${savedOut?.over ? ' · finished' : ''}</small></span>
             <span class="chev">›</span></button>`
         : ''
     }
     <div class="stack">
-      <button class="btn primary big" data-act="create"><span class="ico">⚡</span> Create online game</button>
-      <button class="btn secondary big" data-act="join"><span class="ico">🔗</span> Join with code</button>
+      ${PEOPLE.filter((p) => p.id !== me)
+        .map((p) => `<button class="btn primary big" data-act="play" data-who="${p.id}"><span class="ico">♟</span> Play ${esc(labelOf(p.id))}</button>`)
+        .join('')}
       <button class="btn ghost big" data-act="local"><span class="ico">🤝</span> Pass &amp; play ${local && !outcomeOf(local).over && local.moves.length ? '<small>(resume)</small>' : ''}</button>
     </div>
+    ${
+      codesOpen
+        ? `<div class="stack codes">
+            <button class="btn secondary" data-act="create"><span class="ico">⚡</span> Create online game (room code)</button>
+            <button class="btn secondary" data-act="join"><span class="ico">🔗</span> Join with code</button>
+          </div>`
+        : ''
+    }
+    <p class="home-links">
+      <span class="muted small">You are <b>${esc(labelOf(me))}</b></span> · <button class="linkbtn" data-act="who">Not you?</button>
+      ${codesOpen ? '' : ` · <button class="linkbtn" data-act="more-ways">Other ways to join</button>`}
+    </p>
     ${installEvt ? `<button class="btn ghost small install" data-act="install">⬇ Install app</button>` : ''}
     ${iosTip ? `<p class="tip">📲 Install on iPhone: tap <b>Share</b> <span class="share-ico">⎋</span> then <b>Add to Home Screen</b>.</p>` : ''}
     <footer class="home-foot">
@@ -353,7 +482,18 @@ function showLobby() {
   currentView = 'lobby';
   const st = session?.state;
   const room = st?.room ?? (session as GuestSession | null)?.room ?? '';
-  if (mode === 'host' && st) {
+  if (fam) {
+    app.innerHTML = `
+    <main class="lobby">
+      <button class="icon-btn back" data-act="leave" aria-label="Cancel">✕</button>
+      <div class="spinner" aria-hidden="true"></div>
+      <h2 id="fam-title">Connecting…</h2>
+      <p class="lobby-status" id="lobby-status"></p>
+      <div class="row gap"><button class="btn primary" data-act="share">Share link</button><button class="btn secondary" data-act="copy">Copy</button></div>
+      <p class="muted center small">Text ${esc(labelOf(fam.other))} the link, or just have them open the app and tap <b>Play ${esc(labelOf(fam.me))}</b>. Whoever opens first waits; the other joins on their own.</p>
+      ${installHint()}
+    </main>`;
+  } else if (mode === 'host' && st) {
     const url = shareUrl(room);
     const mine = st.hostColor === 'w' ? 'White' : 'Black';
     app.innerHTML = `
@@ -390,13 +530,18 @@ function renderLobbyStatus() {
   if (!el) return;
   const txt: Record<NetStatus, string> = {
     starting: 'Connecting to the matchmaker…',
-    waiting: 'Waiting for your opponent to join…',
+    waiting: fam ? 'Ready. You\'ll connect the moment they open the app.' : 'Waiting for your opponent to join…',
     connecting: 'Finding the host phone…',
     connected: 'Connected! Setting up the board…',
     reconnecting: 'Retrying…',
     offline: 'You appear to be offline.',
     error: 'Connection problem.',
   };
+  const title = document.getElementById('fam-title');
+  if (title && fam) {
+    const who = esc(labelOf(fam.other));
+    title.innerHTML = mode === 'host' ? `Waiting for ${who}…` : mode === 'guest' ? `Joining ${who}…` : 'Connecting…';
+  }
   const stuck = net === 'reconnecting' || net === 'error' || net === 'offline';
   const retry = stuck ? ` <button class="btn small ghost" data-act="retry-net">Retry</button>` : '';
   el.innerHTML = `<span class="pulse"></span> ${esc(netDetail || txt[net])}${retry}`;
@@ -534,7 +679,7 @@ function renderGame(animate = false) {
   pill.innerHTML =
     mode === 'local'
       ? `<b>Pass &amp; play</b>`
-      : `<span class="conn-dot ${conn.cls}"></span> Room <b>${esc(st.room)}</b>${st.gameNo > 1 ? ` · Game ${st.gameNo}` : ''}`;
+      : `<span class="conn-dot ${conn.cls}"></span> ${fam ? `vs <b>${esc(labelOf(fam.other))}</b>` : `Room <b>${esc(st.room)}</b>`}${st.gameNo > 1 ? ` · Game ${st.gameNo}` : ''}`;
 
   // status
   let status: string;
@@ -598,7 +743,7 @@ function renderGame(animate = false) {
     actEl.innerHTML = `
       <button class="act wide primary" data-act="rematch" ${rematchOffered && st.offer!.by === me ? 'disabled' : ''}>🔁<span>${rematchLabel}</span></button>
       <button class="act" data-act="result">🏁<span>Result</span></button>
-      ${mode !== 'local' ? `<button class="act" data-act="emote">😀<span>React</span></button>` : ''}
+      ${mode !== 'local' ? `<button class="act" data-act="emote">😀<span>React</span></button>${chatBtnHtml()}` : ''}
       <button class="act" data-act="flip">⇅<span>Flip</span></button>`;
   } else {
     const tbOk = takebackPlies(st, mode === 'local' ? roleOf(st, chess.turn() === 'w' ? 'b' : 'w') : me) > 0 && !pending;
@@ -606,7 +751,7 @@ function renderGame(animate = false) {
       <button class="act" data-act="takeback" ${tbOk ? '' : 'disabled'}>↶<span>Takeback</span></button>
       <button class="act" data-act="draw" ${pending || !st.moves.length ? 'disabled' : ''}>½<span>Draw</span></button>
       <button class="act" data-act="resign">⚑<span>Resign</span></button>
-      ${mode !== 'local' ? `<button class="act" data-act="emote">😀<span>React</span></button>` : ''}
+      ${mode !== 'local' ? `<button class="act" data-act="emote">😀<span>React</span></button>${chatBtnHtml()}` : ''}
       <button class="act" data-act="flip">⇅<span>Flip</span></button>`;
   }
 }
@@ -721,6 +866,28 @@ async function doAction(act: string, el?: HTMLElement) {
   const gid = st?.gameId ?? '';
   const send = (a: Action, by?: Role) => session?.act(a, by);
   switch (act) {
+    case 'play': {
+      const who = el?.dataset.who;
+      if (isPersonId(who)) startFamily(who);
+      return;
+    }
+    case 'iam': {
+      const who = el?.dataset.who;
+      if (!isPersonId(who)) return;
+      profile = { ...profile, me: who };
+      store.saveFamily(profile);
+      const next = pendingPlay;
+      pendingPlay = null;
+      if (next && next !== who) return startFamily(next);
+      return showHome();
+    }
+    case 'who':
+      return showPicker();
+    case 'rename':
+      return openRename();
+    case 'more-ways':
+      codesOpen = true;
+      return showHome();
     case 'create':
       return openCreate();
     case 'join':
@@ -733,9 +900,7 @@ async function doAction(act: string, el?: HTMLElement) {
     case 'resume-online': {
       const s = store.online();
       if (!s) return;
-      if (s.role === 'host' && s.state) startHost(s.state);
-      else startGuest(s.room, s.state);
-      return;
+      return resumeSaved(s);
     }
     case 'settings':
       return openSettings();
@@ -768,10 +933,11 @@ async function doAction(act: string, el?: HTMLElement) {
     case 'share':
     case 'copy': {
       const room = st?.room ?? '';
-      const url = shareUrl(room);
+      const url = fam ? playLink(`${location.origin}${location.pathname}`, fam.me) : shareUrl(room);
+      const text = fam ? `${labelOf(fam.me)} is waiting to play chess! Tap to join:` : `Play chess with me on ${APP_NAME}! Room code ${room}`;
       if (act === 'share' && navigator.share) {
         try {
-          await navigator.share({ title: APP_NAME, text: `Play chess with me on ${APP_NAME}! Room code ${room}`, url });
+          await navigator.share({ title: APP_NAME, text, url });
         } catch {
           /* cancelled */
         }
@@ -795,6 +961,8 @@ async function doAction(act: string, el?: HTMLElement) {
       return;
     case 'emote':
       return openEmotes();
+    case 'chat':
+      return openChat();
     case 'takeback': {
       if (!st) return;
       if (mode === 'local') {
@@ -993,6 +1161,151 @@ function closeScanner() {
   scanHandle = null;
 }
 
+// ------------------------------------------------------------------ chat
+function chatRoom(): string {
+  return session?.state?.room ?? (session as GuestSession | null)?.room ?? '';
+}
+function loadChat(room: string, role: Role) {
+  const c = store.chat(room);
+  // Lines are stored as host/guest; if this phone has the other seat now, "mine" and "theirs" swap.
+  chatLines = c.as && c.as !== role ? c.lines.map((l) => ({ ...l, from: flipRole(l.from) })) : c.lines;
+  chatUnread = c.unread;
+}
+function persistChat() {
+  const room = chatRoom();
+  if (room) store.saveChat({ room, lines: chatLines, unread: chatUnread, as: mode === 'host' || mode === 'guest' ? mode : undefined });
+}
+function pushChat(from: Role, text: string): ChatLine {
+  const line: ChatLine = { from, text, at: Date.now() };
+  chatLines.push(line);
+  if (chatLines.length > CHAT_KEEP) chatLines = chatLines.slice(-CHAT_KEEP);
+  return line;
+}
+function chatBtnHtml(): string {
+  const n = chatUnread;
+  const badge = n ? `<i class="badge">${n > 9 ? '9+' : n}</i>` : '';
+  return `<button class="act chat" data-act="chat" aria-label="Chat${n ? `, ${n} unread` : ''}">💬<span>Chat</span>${badge}</button>`;
+}
+function updateChatBadge() {
+  const b = document.querySelector<HTMLElement>('.act.chat');
+  if (!b) return;
+  b.querySelector('.badge')?.remove();
+  b.setAttribute('aria-label', `Chat${chatUnread ? `, ${chatUnread} unread` : ''}`);
+  if (chatUnread) b.insertAdjacentHTML('beforeend', `<i class="badge">${chatUnread > 9 ? '9+' : chatUnread}</i>`);
+}
+
+function onChatIn(text: string) {
+  const st = session?.state;
+  if (!st || mode === 'local' || mode === null) return;
+  const from = otherRole(myRole(st));
+  const line = pushChat(from, text);
+  if (chatSheet && chatAppend) {
+    chatAppend(line); // being read right now
+    play('emote');
+  } else {
+    chatUnread++;
+    play('notify');
+    buzz('notify');
+    const preview = text.length > 60 ? text.slice(0, 57) + '…' : text;
+    document.querySelectorAll('.toast.chat-toast').forEach((t) => t.remove()); // one preview at a time, so the board's top edge stays clear
+    toast(`💬 <b>${esc(nameOf(st, from))}</b>: ${esc(preview)}`, { ms: 4200, cls: 'chat-toast', action: { label: 'Open', run: () => openChat() } });
+  }
+  persistChat();
+  updateChatBadge();
+}
+
+function openChat() {
+  const st = session?.state;
+  if (!st || mode === 'local' || mode === null || chatSheet) return;
+  const me = myRole(st);
+  const them = otherRole(me);
+  const oppPersona = st.personas?.[them] || '';
+  const s = sheet(
+    `<div class="chat-head"><h2>Chat</h2><small class="muted">with ${esc(nameOf(st, them))}</small></div>
+     <div class="chat-log" id="chat-log" role="log" aria-live="polite"></div>
+     <div class="taunts">${taunts(oppPersona).map((t) => `<button type="button" class="chip" data-taunt="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+     <form class="chat-form" id="chat-form" autocomplete="off">
+       <input id="chat-in" maxlength="140" enterkeyhint="send" autocomplete="off" autocapitalize="sentences" placeholder="Say something…" aria-label="Message">
+       <button class="btn primary" type="submit" id="chat-send">Send</button>
+     </form>`,
+    {
+      cls: 'chat',
+      onClose: () => {
+        chatSheet = null;
+        chatAppend = null;
+        vv?.removeEventListener('resize', fit);
+        vv?.removeEventListener('scroll', fit);
+      },
+    },
+  );
+  chatSheet = s;
+  document.querySelectorAll('.toast.chat-toast').forEach((t) => t.remove());
+  const back = s.el.parentElement as HTMLElement;
+  back.classList.add('chat-back');
+  const log = s.el.querySelector<HTMLElement>('#chat-log')!;
+  const input = s.el.querySelector<HTMLInputElement>('#chat-in')!;
+  const stick = () => {
+    log.scrollTop = log.scrollHeight;
+  };
+  const add = (l: ChatLine) => {
+    log.querySelector('.chat-empty')?.remove();
+    const mine = l.from === me;
+    const row = document.createElement('div');
+    row.className = 'msg ' + (mine ? 'me' : 'opp');
+    const who = document.createElement('small');
+    who.textContent = mine ? 'You' : nameOf(st, l.from);
+    const body = document.createElement('span');
+    body.textContent = l.text;
+    row.append(who, body);
+    log.appendChild(row);
+    stick();
+  };
+  chatAppend = add;
+  if (!chatLines.length) log.innerHTML = '<p class="muted small chat-empty">No messages yet. Trash talk responsibly. 😏</p>';
+  else chatLines.forEach(add);
+
+  // Keep the sheet above the on-screen keyboard (iOS Safari does not resize fixed layouts).
+  const vv = window.visualViewport;
+  function fit() {
+    if (!vv) return;
+    const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    back.style.setProperty('--kb', kb + 'px');
+    back.style.setProperty('--vvh', Math.round(vv.height) + 'px');
+    back.classList.toggle('kb', kb > 80);
+    stick();
+  }
+  vv?.addEventListener('resize', fit);
+  vv?.addEventListener('scroll', fit);
+  fit();
+
+  const send = (raw: string) => {
+    const r = session?.chat(raw);
+    if (!r) return false;
+    if (!r.ok) {
+      if (r.reason === 'offline') toast("Can't reach your opponent right now, so that wasn't sent", { ms: 3000 });
+      else if (r.reason === 'limited') toast('Easy there, one message at a time 😅', { ms: 1800 });
+      return false;
+    }
+    const line = pushChat(me, r.text);
+    chatAppend?.(line);
+    persistChat();
+    return true;
+  };
+  s.el.querySelector<HTMLFormElement>('#chat-form')!.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (send(input.value)) input.value = '';
+    input.focus({ preventScroll: true }); // keep the keyboard up
+  });
+  // Tapping Send or a taunt must not blur the input (that would drop the iOS keyboard).
+  s.el.querySelectorAll<HTMLElement>('#chat-send, [data-taunt]').forEach((b) => b.addEventListener('pointerdown', (e) => e.preventDefault()));
+  s.el.querySelectorAll<HTMLButtonElement>('[data-taunt]').forEach((b) => b.addEventListener('click', () => void send(b.dataset.taunt!)));
+
+  chatUnread = 0;
+  persistChat();
+  updateChatBadge();
+  requestAnimationFrame(stick);
+}
+
 function openEmotes() {
   const s = sheet(`<h2>Send a reaction</h2><div class="emotes">${EMOTES.map((e) => `<button data-e="${e}">${e}</button>`).join('')}</div>`, { cls: 'compact' });
   s.el.querySelectorAll<HTMLButtonElement>('[data-e]').forEach((b) =>
@@ -1009,7 +1322,7 @@ function openMore() {
   const s = sheet(`
     <h2>Game menu</h2>
     <div class="menu">
-      ${mode !== 'local' && st ? `<button data-m="share">📤 Share room link <small>${esc(st.room)}</small></button>` : ''}
+      ${mode !== 'local' && st ? `<button data-m="share">📤 Share ${fam ? 'my link' : 'room link'} ${fam ? '' : `<small>${esc(st.room)}</small>`}</button>` : ''}
       ${st?.moves.length ? `<button data-m="pgn">📋 Share game (PGN)</button>` : ''}
       <button data-m="sound">${settings.sound ? '🔊 Sound on' : '🔇 Sound off'}</button>
       <button data-m="settings">⚙️ Settings &amp; themes</button>
@@ -1147,6 +1460,18 @@ addEventListener('beforeinstallprompt', (e) => {
 
 /** Join from a share link (#join=CODE) or from a join stashed before a reload. */
 function handleHash(): boolean {
+  const play = personFromHash(location.hash);
+  if (play) {
+    history.replaceState(null, '', location.pathname + location.search);
+    if (!profile.me) {
+      pendingPlay = play; // pick who you are first, then we go straight into the game
+      showPicker();
+    } else if (play === profile.me) {
+      showHome();
+      toast(`That link is for someone else. You're ${esc(labelOf(profile.me))}.`, { ms: 4000 });
+    } else startFamily(play);
+    return true;
+  }
   const fromHash = codeFromText(location.hash);
   if (fromHash) {
     stashPendingJoin(fromHash); // survives any reload until the join completes or is abandoned
@@ -1171,7 +1496,7 @@ function handleHash(): boolean {
   return true;
 }
 addEventListener('hashchange', () => {
-  if (location.hash.includes('join=')) {
+  if (location.hash.includes('join=') || location.hash.includes('play=')) {
     closeAllSheets();
     handleHash();
   }
@@ -1191,7 +1516,6 @@ if (!handleHash()) {
   const saved = store.online();
   // Jump straight back into an unfinished online game (e.g. after iOS killed the tab).
   if (saved && saved.state && !outcomeOf(saved.state).over && Date.now() - saved.savedAt < 1000 * 60 * 60 * 24 * 3) {
-    if (saved.role === 'host') startHost(saved.state);
-    else startGuest(saved.room, saved.state);
+    resumeSaved(saved);
   } else showHome();
 }

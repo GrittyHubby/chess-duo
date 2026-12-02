@@ -1,7 +1,7 @@
 // Host / guest / local sessions on top of the pure reducer. Transport-agnostic:
 // anything that can deliver ordered JSON messages implements `Link`.
 import {
-  PROTO, isAction, isMatchState, isMsg, sanitizeName, sanitizePersona, normalizeMatch, mergeOnHello, newId, reduce, roleOf,
+  ChatLimiter, sanitizeChat, PROTO, isAction, isMatchState, isMsg, sanitizeName, sanitizePersona, normalizeMatch, mergeOnHello, newId, reduce, roleOf,
   type Action, type MatchState, type Msg, type Persona, type Role,
 } from './protocol';
 import { replay } from './game';
@@ -16,16 +16,21 @@ export interface SessionEvents {
   /** Called whenever the visible state changes. `local` = caused by this device. */
   onState(st: MatchState, local: boolean): void;
   onEmote?(e: string): void;
+  /** A sanitized, rate-limited chat message from the other phone. */
+  onChat?(text: string): void;
   onPeer?(connected: boolean): void;
   onReject?(reason: string): void;
   onError?(code: string, message: string): void;
 }
+
+export type ChatResult = { ok: true; text: string } | { ok: false; reason: 'empty' | 'offline' | 'limited' };
 
 export interface Session {
   readonly role: Role | 'local';
   state: MatchState | null;
   act(a: Action, by?: Role): boolean;
   emote(e: string): void;
+  chat(text: string): ChatResult;
   readonly peerConnected: boolean;
 }
 
@@ -33,6 +38,8 @@ export class HostSession implements Session {
   readonly role = 'host' as const;
   link: Link | null = null;
   guestClientId: string | null = null;
+  private inLimit = new ChatLimiter();
+  private outLimit = new ChatLimiter();
   constructor(public state: MatchState, private ev: SessionEvents, private newGameId: () => string = () => newId()) {}
 
   get peerConnected() {
@@ -96,6 +103,12 @@ export class HostSession implements Session {
       case 'emote':
         if (link === this.link) this.ev.onEmote?.(String(m.e).slice(0, 4));
         return;
+      case 'chat': {
+        if (link !== this.link || !this.inLimit.allow()) return;
+        const text = sanitizeChat(m.text);
+        if (text) this.ev.onChat?.(text);
+        return;
+      }
       case 'ping':
         link.send({ t: 'pong', ts: m.ts });
         return;
@@ -129,6 +142,15 @@ export class HostSession implements Session {
   emote(e: string) {
     if (this.link?.open) this.link.send({ t: 'emote', e });
   }
+
+  chat(raw: string): ChatResult {
+    const text = sanitizeChat(raw);
+    if (!text) return { ok: false, reason: 'empty' };
+    if (!this.link?.open) return { ok: false, reason: 'offline' };
+    if (!this.outLimit.allow()) return { ok: false, reason: 'limited' };
+    this.link.send({ t: 'chat', text });
+    return { ok: true, text };
+  }
 }
 
 export class GuestSession implements Session {
@@ -136,6 +158,8 @@ export class GuestSession implements Session {
   link: Link | null = null;
   synced = false;
   outbox: Action[] = [];
+  private inLimit = new ChatLimiter();
+  private outLimit = new ChatLimiter();
   constructor(
     public room: string,
     public state: MatchState | null,
@@ -180,6 +204,12 @@ export class GuestSession implements Session {
       case 'emote':
         this.ev.onEmote?.(String(m.e).slice(0, 4));
         return;
+      case 'chat': {
+        if (!this.inLimit.allow()) return;
+        const text = sanitizeChat(m.text);
+        if (text) this.ev.onChat?.(text);
+        return;
+      }
       case 'ping':
         link.send({ t: 'pong', ts: m.ts });
         return;
@@ -215,6 +245,15 @@ export class GuestSession implements Session {
   emote(e: string) {
     if (this.link?.open && this.synced) this.link.send({ t: 'emote', e });
   }
+
+  chat(raw: string): ChatResult {
+    const text = sanitizeChat(raw);
+    if (!text) return { ok: false, reason: 'empty' };
+    if (!this.link?.open || !this.synced) return { ok: false, reason: 'offline' };
+    if (!this.outLimit.allow()) return { ok: false, reason: 'limited' };
+    this.link.send({ t: 'chat', text });
+    return { ok: true, text };
+  }
 }
 
 /** Pass-and-play on one device: the side to move acts; this device is the authority. */
@@ -235,4 +274,7 @@ export class LocalSession implements Session {
     return true;
   }
   emote() {}
+  chat(): ChatResult {
+    return { ok: false, reason: 'offline' }; // no chat in pass-and-play
+  }
 }

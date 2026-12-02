@@ -45,6 +45,7 @@ export type Msg =
   | { t: 'state'; state: MatchState }
   | { t: 'act'; act: Action }
   | { t: 'emote'; e: string }
+  | { t: 'chat'; text: string }
   | { t: 'ping'; ts: number }
   | { t: 'pong'; ts: number }
   | { t: 'error'; code: 'proto' | 'room' | 'busy'; message: string };
@@ -80,6 +81,44 @@ export function isAction(x: unknown): x is Action {
 }
 
 export const EMOTES = ['👍', '😮', '😂', '😬', '🔥', '🤝', 'GG'];
+
+// ---- chat (1.2.0). Sent as { t: 'chat', text } over the same link as emotes; never stored in MatchState.
+export const CHAT_MAX = 140;
+export const CHAT_KEEP = 100; // transcript lines kept per room
+export interface ChatLine {
+  from: Role;
+  text: string;
+  at: number;
+}
+
+/** Strip control and bidi-override characters, flatten whitespace, trim, cap at CHAT_MAX characters. Non-strings become ''. */
+export function sanitizeChat(x: unknown): string {
+  if (typeof x !== 'string') return '';
+  const flat = x
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return Array.from(flat).slice(0, CHAT_MAX).join('').trim();
+}
+
+/** Light sliding-window limiter: at most `max` messages per `windowMs`, and `minGapMs` between two. */
+export class ChatLimiter {
+  private times: number[] = [];
+  constructor(private max = 8, private windowMs = 10_000, private minGapMs = 250) {}
+  allow(now = Date.now()): boolean {
+    this.times = this.times.filter((t) => now - t < this.windowMs && t <= now);
+    const last = this.times[this.times.length - 1];
+    if (this.times.length >= this.max || (last !== undefined && now - last < this.minGapMs)) return false;
+    this.times.push(now);
+    return true;
+  }
+}
+
+/** Ready-made banter. The "nice try" line follows who you are playing: a kid gets "kid", Dad gets "old man", anyone else a plain one. */
+export function taunts(opponent: Persona): string[] {
+  const nice = opponent === 'kid' ? 'Nice try, kid 😎' : opponent === 'dad' ? 'Nice try, old man 😎' : 'Nice try 😎';
+  return ['Is that your final move?', 'Checkmate incoming 😏', nice, 'Rematch?', 'GG', 'Ouch! 😬'];
+}
 
 export function other(s: Side): Side {
   return s === 'w' ? 'b' : 'w';
@@ -303,7 +342,7 @@ export function mergeOnHello(host: MatchState, guest: MatchState | null): MatchS
 export function isMsg(x: unknown): x is Msg {
   if (!x || typeof x !== 'object') return false;
   const t = (x as { t?: unknown }).t;
-  return typeof t === 'string' && ['hello', 'state', 'act', 'emote', 'ping', 'pong', 'error'].includes(t);
+  return typeof t === 'string' && ['hello', 'state', 'act', 'emote', 'chat', 'ping', 'pong', 'error'].includes(t);
 }
 
 export function isMatchState(x: unknown): x is MatchState {
@@ -343,5 +382,22 @@ export function normalizeMatch(s: MatchState): MatchState {
       host: sanitizePersona(s.personas?.host),
       guest: sanitizePersona(s.personas?.guest),
     },
+  };
+}
+
+/**
+ * Re-read a match from the other seat's point of view (host <-> guest). Used by family play,
+ * where whichever phone opens first hosts, so a saved game may have been saved in the other role.
+ * Moves, game id, revision and results are untouched; it is its own inverse.
+ */
+export function swapRoles(s: MatchState): MatchState {
+  return {
+    ...s,
+    hostColor: other(s.hostColor),
+    names: { host: s.names.guest, guest: s.names.host },
+    personas: { host: sanitizePersona(s.personas?.guest), guest: sanitizePersona(s.personas?.host) },
+    score: { host: s.score.guest, guest: s.score.host },
+    offer: s.offer ? { ...s.offer, by: otherRole(s.offer.by) } : null,
+    note: s.note ? { ...s.note, by: otherRole(s.note.by) } : null,
   };
 }

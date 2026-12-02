@@ -4,6 +4,7 @@
 import Peer, { type DataConnection } from 'peerjs';
 import type { Msg } from './protocol';
 import type { Link } from './session';
+import { peerIdFor } from './family';
 
 export type NetStatus =
   | 'starting' // talking to the broker / relay
@@ -17,10 +18,14 @@ export type NetStatus =
 export interface TransportHandlers {
   onLink(link: NetLink): void;
   onStatus(s: NetStatus, detail?: string): void;
+  /** Family play only: which seat this phone ended up in. May fire again if the other phone vanishes. */
+  onRole?(r: 'host' | 'guest'): void;
 }
 
 export interface Transport {
   host(room: string, h: TransportHandlers): void;
+  /** Family play: try to host; if someone already holds the id, join them instead. */
+  auto?(room: string, h: TransportHandlers): void;
   join(room: string, h: TransportHandlers): void;
   /** Nudge: the app came back to the foreground or the network changed. */
   wake(): void;
@@ -227,6 +232,10 @@ export class PeerTransport implements Transport {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private attempt = 0;
   private dead = false;
+  /** Family mode: no host/guest choice up front. Whoever registers the room id first hosts. */
+  private autoMode = false;
+  private hostedOnce = false;
+  private unavail = 0;
   /** Guest-only: first attempt is always 'direct' (1.0.2 ICE). Switches to 'relay' only after that fails. */
   iceMode: IceMode = 'direct';
   usedFallback = false;
@@ -246,11 +255,22 @@ export class PeerTransport implements Transport {
 
   host(room: string, h: TransportHandlers) {
     this.mode = 'host';
+    this.autoMode = false;
+    this.room = room;
+    this.h = h;
+    this.startHost();
+  }
+  auto(room: string, h: TransportHandlers) {
+    this.mode = 'host';
+    this.autoMode = true;
+    this.hostedOnce = false;
+    this.unavail = 0;
     this.room = room;
     this.h = h;
     this.startHost();
   }
   join(room: string, h: TransportHandlers) {
+    this.autoMode = false;
     this.mode = 'join';
     this.room = room;
     this.h = h;
@@ -290,10 +310,14 @@ export class PeerTransport implements Transport {
     if (this.dead) return;
     this.resetPeer();
     this.status('starting');
-    const peer = this.makePeer(PREFIX + this.room.toLowerCase());
+    const peer = this.makePeer(peerIdFor(this.room, PREFIX));
     this.peer = peer;
     peer.on('open', () => {
       this.attempt = 0;
+      if (this.autoMode && !this.hostedOnce) {
+        this.hostedOnce = true;
+        this.h?.onRole?.('host');
+      }
       if (!this.link?.open) this.status('waiting');
     });
     peer.on('connection', (conn) => {
@@ -314,7 +338,10 @@ export class PeerTransport implements Transport {
     peer.on('error', (err: any) => {
       if (peer !== this.peer) return;
       const type = err?.type as string | undefined;
-      if (type === 'unavailable-id') {
+      if (type === 'unavailable-id' && this.autoMode && !this.hostedOnce) {
+        // Someone else already holds the family id: they are the host, so we join them.
+        this.becomeGuest();
+      } else if (type === 'unavailable-id') {
         // Our previous session (e.g. before a reload) still holds the id for a few seconds.
         this.status('reconnecting', 'Reclaiming the room…');
         this.schedule(() => this.startHost(), 3000);
@@ -327,6 +354,25 @@ export class PeerTransport implements Transport {
         this.schedule(() => this.startHost());
       }
     });
+  }
+
+  private becomeGuest() {
+    this.resetPeer();
+    this.mode = 'join';
+    this.unavail = 0;
+    this.attempt = 0;
+    this.h?.onRole?.('guest');
+    this.startGuest();
+  }
+
+  /** Family mode: the host is gone for good, so take the id ourselves (the next phone to open joins us). */
+  private becomeHost() {
+    this.resetPeer();
+    this.mode = 'host';
+    this.hostedOnce = false;
+    this.unavail = 0;
+    this.attempt = 0;
+    this.startHost();
   }
 
   private startGuest() {
@@ -344,6 +390,10 @@ export class PeerTransport implements Transport {
         if (peer !== this.peer) return;
         const type = err?.type as string | undefined;
         if (type === 'peer-unavailable') {
+          if (this.autoMode && ++this.unavail >= 3) {
+            this.becomeHost();
+            return;
+          }
           this.status('reconnecting', 'Waiting for the host phone to come online…');
           this.schedule(() => this.dial(), 3000);
         } else if (type === 'browser-incompatible') {
@@ -368,7 +418,7 @@ export class PeerTransport implements Transport {
     }
     this.status(this.attempt ? 'reconnecting' : 'connecting', this.iceMode === 'relay' ? MSG_DIRECT_FAIL : undefined);
     // Handshake options are unchanged from 1.0.2; only the Peer ICE config may differ on a later attempt.
-    const conn = this.peer.connect(PREFIX + this.room.toLowerCase(), { reliable: true, serialization: 'json' });
+    const conn = this.peer.connect(peerIdFor(this.room, PREFIX), { reliable: true, serialization: 'json' });
     const timeoutMs = this.iceMode === 'relay' ? RELAY_DIAL_MS : DIRECT_DIAL_MS;
     const timeout = setTimeout(() => {
       if (!conn.open) {
@@ -393,6 +443,7 @@ export class PeerTransport implements Transport {
         return;
       }
       this.attempt = 0;
+      this.unavail = 0;
       const link = new PeerLink(conn);
       this.link = link;
       this.h!.onLink(link);

@@ -1,6 +1,6 @@
 {
   "name": "chess-duo",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "description": "Daddy's Amazing Chess App — two-player chess PWA: phone-to-phone over WebRTC or pass-and-play offline.",
   "type": "module",

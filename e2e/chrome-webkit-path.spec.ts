@@ -7,9 +7,10 @@ import { test, expect, chromium, webkit, type Page, type Browser } from '@playwr
 
 async function boot(browser: Browser) {
   const context = await browser.newContext({ viewport: { width: 412, height: 915 } });
+  await context.addInitScript(() => localStorage.setItem('chessduo.family.v1', JSON.stringify({ me: 'dad' })));
   const page = await context.newPage();
   await page.goto('/');
-  await expect(page.getByText('Create online game')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('Other ways to join')).toBeVisible({ timeout: 15_000 });
   return { context, page };
 }
 
@@ -34,6 +35,7 @@ test('Chromium host + WebKit guest can play, preferring the 1.0.2 direct path', 
     const host = await boot(chrome);
     const guest = await boot(safari);
 
+    await host.page.getByRole('button', { name: /Other ways to join/ }).click(); // the room-code flow is hidden by default
     await host.page.getByText('Create online game').click();
     await host.page.locator('#f-name').fill('Dad');
     await host.page.locator('#go').click();
@@ -41,6 +43,7 @@ test('Chromium host + WebKit guest can play, preferring the 1.0.2 direct path', 
     const room = (await host.page.locator('.code').innerText()).replace(/\s+/g, '');
     expect(room).toMatch(/^[A-Z0-9]{5}$/);
 
+    await guest.page.getByRole('button', { name: /Other ways to join/ }).click();
     await guest.page.getByText('Join with code').click();
     await guest.page.locator('#f-name').fill('Sam');
     await guest.page.locator('#f-code').fill(room);

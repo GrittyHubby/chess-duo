@@ -2,20 +2,22 @@
 
 Special edition of the two-player chess PWA (the repo and site path remain `chess-duo`).
 
-A two-player chess app for two phones. One phone creates a game, the other joins by code, link or QR,
+A two-player chess app for a family's phones. Pick who you are once, tap who you want to play, and the phones find each other with no code (room codes, links and QR still work under "Other ways to join"),
 and moves go straight between the phones over WebRTC. It's an installable PWA (Android Chrome and
 iPhone Safari 16.4+), with no accounts, no ads and no tracking. It also has offline **pass & play** on one phone.
 
 ## How to play
 
-**Online (two phones)**
-1. Phone A: **Create online game** → pick White / Random / Black → **Create room**.
-2. Phone A shows a 5-letter **room code**, a **QR code** and **Share link**.
-3. Phone B: **Join with code** and type the code, *or* point the camera at the QR, *or* open the shared link.
-4. Play. Tap a piece then a dot, or drag it. Below the board: **Takeback** (the other player must approve),
-   **Draw**, **Resign**, **React** (emoji), **Flip**. After the game: **Rematch** (colors swap, score is kept).
+**Online, family play (two phones, no codes)**
+1. First launch: pick **Who are you?** (Dad, Mom, Kid 1, Kid 2). Once per phone; **Edit names** renames them on that phone only.
+2. Home shows **Play <person>**. Tap the person you want to play. The first phone to open waits ("Waiting for Mom…"); the other phone taps **Play <you>** and joins on its own. **Share link** texts a `#play=` link that opens straight into that game.
+3. Play. Tap a piece then a dot, or drag it. Below the board: **Takeback** (the other player must approve),
+   **Draw**, **Resign**, **React** (emoji), **Chat**, **Flip**. After the game: **Rematch** (colors swap, score is kept).
+4. **Chat** opens a small sheet with the conversation, six ready-made taunts and a text box. New messages show a toast, a sound, a vibration on Android and a badge on the button. Chat is saved with the game.
 5. If a phone drops (tunnel, app switch, screen lock), just reopen the app: it reconnects and resyncs on its own.
-   Unfinished games resume automatically when you open the app.
+   Unfinished games resume automatically when you open the app, even if the two phones end up in the opposite host/guest seats.
+
+**Online with a room code** (under **Other ways to join**): **Create online game** shows a 5-letter code, QR and **Share link**; the other phone uses **Join with code**, the QR, or the link.
 
 **Pass & play**: **Pass & play** on the home screen. Works offline. The board turns to whoever moves (switch this off in Settings).
 
@@ -79,8 +81,9 @@ drop). A host that lost its storage recovers the game from the guest.
 ## Project layout
 
 ```
+src/family.ts      who-are-you profile, deterministic pair ids, #play links
 src/game.ts        chess helpers on chess.js (outcome, material, SAN, PGN)
-src/protocol.ts    match state, actions, authoritative reducer, reconnect merge, room codes
+src/protocol.ts    match state, actions, authoritative reducer, reconnect merge, room codes, chat helpers, swapRoles
 src/session.ts     HostSession / GuestSession / LocalSession over an abstract Link
 src/transport.ts   PeerJS WebRTC transport (+heartbeat, redial), optional WebSocket relay, ICE config
 src/board.ts       DOM board: pointer drag/tap, dots, highlights, animation, promotion picker

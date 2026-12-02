@@ -59,7 +59,9 @@ describe('share link on first visit', () => {
   });
 
   it('a plain visit with no pending join shows the home screen', async () => {
+    localStorage.setItem('chessduo.family.v1', JSON.stringify({ me: 'mom' }));
     await boot('/chess-duo/');
-    expect(document.body.textContent).toContain('Create online game');
+    expect(document.body.textContent).toContain('Play Dad');
+    expect(document.body.textContent).toContain('Other ways to join');
   });
 });

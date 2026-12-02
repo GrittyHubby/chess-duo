@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0 — 2026-12-02 (family play + chat)
+
+**No more room codes (family play)**
+- First launch asks **Who are you?** once (Dad, Mom, Kid 1, Kid 2) and remembers it on that phone. Names are editable locally (**Edit names**); no real names are built in.
+- Home now shows **Play <person>** buttons. Two people always meet at the same PeerJS id, `chessduo-fam-v1-<hash of the sorted pair + a fixed app salt>`, so whichever phone opens first hosts and waits ("Waiting for Mom…"); the other phone finds the id taken and joins as guest automatically. If both open at the same instant, the broker gives the id to one of them and the other joins it.
+- While waiting there is a **Share link** button. The link is `…/#play=<sender>` and opens straight into a game with the sender (on a phone that hasn't picked who it is yet, it asks first, then goes straight in).
+- If the host leaves for good (about 10 s of failed redials), the guest takes the host seat itself, so the next phone to open joins it. The game carries on from the same position, score and offers: a phone that comes back in the other seat re-reads its saved game from that seat (`swapRoles`). Colors, moves and whose turn it is never change.
+- The old room code / QR / **Join with code** flow is unchanged and still works, tucked under a small **Other ways to join** link. `CODES_VISIBLE_BY_DEFAULT` in `src/brand.ts` brings the buttons back up front.
+- Not hidden-secret security: the pair id is derived from public information, so anyone who knows the scheme could dial a waiting phone and play chess or chat with it. A family-only passphrase mixed into the hash would close that (not included).
+
+**In-game chat (online games only)**
+- **Chat** button with an unread badge next to React. It opens a compact bottom sheet: transcript ("You" / the other person), a one-line input with Send, and a scrolling row of six ready-made taunts (the "Nice try" one follows who you are playing: "kid", "old man", or neutral). Emoji reactions are unchanged.
+- A message that arrives while the sheet is closed shows a toast preview with an Open button, plays the notify sound, buzzes on Android and bumps the badge. Nothing is sent to a server: it rides the existing peer-to-peer link as `{ t: 'chat', text }`.
+- Text is trimmed, control and bidi characters stripped, 140-character cap, shown as plain text. Light rate limit (8 per 10 s and a short gap) on send and again on receive. Not available in pass & play.
+- The transcript and unread count are saved per room with the saved game, survive reloads and reconnects, and are dropped with it (new room, leaving the game). A rematch in the same room keeps the chat.
+- The sheet follows the on-screen keyboard (`visualViewport`) so the input stays visible, and stays under 40% of the screen height so the board stays visible above it.
+- Both phones need 1.2.0: an older phone silently ignores chat messages (the protocol version is unchanged, so games still play).
+
 ## 1.1.1 — 2026-12-01
 
 - Home wordmark: the middle grid column is now `max-content` instead of `1fr`, and the second title line is a block so that width is the two-line title rather than a single long line. The bookend rooks stay tight against the title on a wide desktop instead of drifting to the edges of the 520px home column. The two-line phone wrap at 320–412px is unchanged. Connection / ICE code was not changed.

@@ -6,7 +6,7 @@ export function esc(s: string): string {
 }
 
 let toastHost: HTMLDivElement | null = null;
-export function toast(html: string, opts: { ms?: number; action?: { label: string; run: () => void } } = {}) {
+export function toast(html: string, opts: { ms?: number; cls?: string; action?: { label: string; run: () => void } } = {}) {
   if (!toastHost) {
     toastHost = document.createElement('div');
     toastHost.className = 'toasts';
@@ -15,7 +15,7 @@ export function toast(html: string, opts: { ms?: number; action?: { label: strin
     document.body.appendChild(toastHost);
   }
   const t = document.createElement('div');
-  t.className = 'toast';
+  t.className = 'toast' + (opts.cls ? ' ' + opts.cls : '');
   t.innerHTML = `<span>${html}</span>`;
   if (opts.action) {
     const b = document.createElement('button');
