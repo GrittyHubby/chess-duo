@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1 — 2026-12-05 (phones on cellular can connect)
+
+**Fixed: two phones connected on Wi-Fi but not over cellular**
+- Cause: the app's default relay, `freeturn.net`, no longer exists (its DNS name is gone), so the first connection attempt had no working relay at all. On cellular (carrier-grade NAT) a direct link usually can't form, so the connection failed. The retry relay only ran on the joining phone and used a single public server.
+- Both phones now carry STUN **and** a TURN relay from the very first attempt. The relay is `turn.evan-brass.net` (no sign-up) over UDP 3478, TCP 3478 and **TLS on 443**, which strict mobile carriers allow. A direct path (same Wi-Fi etc.) is still preferred; the relay is only used when needed.
+- If the first 15 seconds don't connect, the joining phone retries relay-only (`iceTransportPolicy: 'relay'`), says **"Connecting via relay…"**, and keeps retrying with a fresh connection every few seconds instead of waiting on a stale one. Coming back to the app or regaining the network (`wake`) still restarts the attempt, and a dropped game re-dials on its own.
+- Relays live in one file, `src/turn-config.ts`. It can also fetch fresh credentials from a managed relay (`REMOTE_ICE_URL`, 3 s limit, static relays used if that fails); that is off for now.
+- `?relay=1` on the app address forces both phones to relay-only (for testing a stubborn network).
+- Tests: updated ICE tests; new `e2e/relay-only.spec.ts` connects two browsers using **only** the relay and sends a chat message and a move. With the old dead relay configured, that same test fails.
+
 ## 1.2.0 — 2026-12-02 (family play + chat)
 
 **No more room codes (family play)**

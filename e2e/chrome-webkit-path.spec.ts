@@ -1,7 +1,7 @@
 /**
  * Regression: Chromium ↔ WebKit stands in for Android Chrome ↔ iPhone Safari.
- * The first ICE attempt must be the unchanged 1.0.2 "direct" path. Relay is only
- * allowed after that attempt fails (as on networks that block UDP).
+ * The first ICE attempt allows every path and must pick a direct one on a LAN. A relay-only
+ * retry happens only after that attempt fails (as on networks that block UDP).
  */
 import { test, expect, chromium, webkit, type Page, type Browser } from '@playwright/test';
 
@@ -27,7 +27,7 @@ async function waitForBoard(page: Page, ms: number) {
   return -1;
 }
 
-test('Chromium host + WebKit guest can play, preferring the 1.0.2 direct path', async () => {
+test('Chromium host + WebKit guest can play, preferring the direct path', async () => {
   // Expose local IPs so host candidates work on this machine (same idea as Safari on a LAN).
   const chrome = await chromium.launch({ args: ['--disable-features=WebRtcHideLocalIpsWithMdns'] });
   const safari = await webkit.launch();

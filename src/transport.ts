@@ -5,6 +5,7 @@ import Peer, { type DataConnection } from 'peerjs';
 import type { Msg } from './protocol';
 import type { Link } from './session';
 import { peerIdFor } from './family';
+import { REMOTE_ICE_URL, STATIC_TURN, STUN_SERVERS } from './turn-config';
 
 export type NetStatus =
   | 'starting' // talking to the broker / relay
@@ -49,61 +50,64 @@ const PREFIX = 'chessduo-v1-';
 const HEARTBEAT_MS = 4000;
 const DEAD_AFTER_MS = 13000;
 
-/** First-attempt ICE — kept byte-for-byte identical to 1.0.2 so the working Android↔iPhone path is unchanged. */
+/** First attempt: every kind of path (direct preferred, relay when needed). Then relay-only on retry. */
 export const DIRECT_DIAL_MS = 15000;
 export const RELAY_DIAL_MS = 30000;
 export type IceMode = 'direct' | 'relay';
 
+/** Extra servers fetched at runtime from REMOTE_ICE_URL (if configured); filled in by loadRemoteIce(). */
+let remoteIce: RTCIceServer[] = [];
+let remoteIceLoad: Promise<void> | null = null;
+let remoteIceAt = 0;
+let remoteIceTried = false;
+const REMOTE_ICE_MAX_AGE_MS = 30 * 60 * 1000;
+
+/** Fetch managed-relay credentials once (3 s limit). Never rejects. Instant no-op when no URL is configured. */
+export function loadRemoteIce(url: string = REMOTE_ICE_URL, fetchFn: typeof fetch | undefined = globalThis.fetch): Promise<void> {
+  if (!url || !fetchFn) return Promise.resolve();
+  if (remoteIceLoad && Date.now() - remoteIceAt < REMOTE_ICE_MAX_AGE_MS) return remoteIceLoad;
+  remoteIceAt = Date.now();
+  remoteIceLoad = (async () => {
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = setTimeout(() => ctl?.abort(), 3000);
+    try {
+      const r = await fetchFn(url, { signal: ctl?.signal, cache: 'no-store' });
+      const j = await r.json();
+      if (r.ok && Array.isArray(j) && j.length) remoteIce = j.filter((x: any) => x && x.urls);
+      else remoteIceAt = 0;
+    } catch {
+      remoteIceAt = 0; // try again next time; the static relays still apply
+    } finally {
+      clearTimeout(timer);
+      remoteIceTried = true;
+    }
+  })();
+  return remoteIceLoad;
+}
+
+/** True when a Peer can be created now: no managed relay configured, or we already tried to fetch it once. */
+export function remoteIceReady(url: string = REMOTE_ICE_URL): boolean {
+  return !url || remoteIceTried;
+}
+
 export function iceServers(s: IceSettings = {}): RTCIceServer[] {
-  const list: RTCIceServer[] = [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ];
-  if (s.turnUrl) {
-    list.push({ urls: s.turnUrl.split(/[\s,]+/).filter(Boolean), username: s.turnUser, credential: s.turnPass });
-  } else {
-    // Free public TURN for dev/testing (no signup, best effort, ~2 Mbit/s per peer — plenty for chess).
-    list.push({
-      urls: ['turn:freeturn.net:3478', 'turns:freeturn.net:5349'],
-      username: 'free',
-      credential: 'free',
-    });
-  }
+  const list: RTCIceServer[] = [...STUN_SERVERS];
+  if (s.turnUrl) list.push({ urls: s.turnUrl.split(/[\s,]+/).filter(Boolean), username: s.turnUser, credential: s.turnPass });
+  list.push(...remoteIce, ...STATIC_TURN);
   return list;
 }
 
-/**
- * Extra servers used only after the first, 1.0.2-identical attempt has failed.
- * evan-brass offers TURNS on 443/TCP (no signup), which is what Android Chrome often needs
- * when mDNS .local host candidates can't be resolved and UDP TURN is blocked.
- */
+/** Same servers; the retry differs only in `iceTransportPolicy: 'relay'` (see makePeer). */
 export function fallbackIceServers(s: IceSettings = {}): RTCIceServer[] {
-  return [
-    ...iceServers(s),
-    {
-      urls: [
-        'turn:turn.evan-brass.net',
-        'turn:turn.evan-brass.net?transport=tcp',
-        'turns:turn.evan-brass.net:443?transport=tcp',
-      ],
-      username: 'user',
-      credential: 'password',
-    },
-    {
-      urls: ['turn:freeturn.net:3478?transport=tcp', 'turns:freeturn.net:5349?transport=tcp'],
-      username: 'free',
-      credential: 'free',
-    },
-  ];
+  return iceServers(s);
 }
 
-export const MSG_DIRECT_FAIL = 'Direct connection didn\'t work. Trying a relay…';
-export const MSG_RELAY_FAIL =
-  "Couldn't reach the other phone through a relay. Retry, or try turning Wi-Fi off and using cellular.";
+export const MSG_DIRECT_FAIL = 'Connecting via relay…';
+export const MSG_RELAY_FAIL = 'Still connecting via relay… trying again.';
 export const MSG_STILL_TRYING = 'Still trying to reach the other phone…';
 export const MSG_BROKER = "Can't reach the matchmaker. Check your internet and try again.";
 
-/** Pure policy for what happens when a dial times out. First attempt stays 15s / same message as 1.0.2 unless we then fall back. */
+/** Pure policy for what happens when a dial times out. First attempt 15s with every path allowed; then relay-only attempts. */
 export function afterDialTimeout(kind: { role: 'host' | 'join'; iceMode: IceMode }): {
   nextMode: IceMode;
   usedFallback: boolean;
@@ -115,7 +119,7 @@ export function afterDialTimeout(kind: { role: 'host' | 'join'; iceMode: IceMode
     return { nextMode: 'relay', usedFallback: true, recutPeer: true, waitMs: 400, message: MSG_DIRECT_FAIL };
   }
   if (kind.iceMode === 'relay') {
-    return { nextMode: 'relay', usedFallback: true, recutPeer: false, waitMs: 5000, message: MSG_RELAY_FAIL };
+    return { nextMode: 'relay', usedFallback: true, recutPeer: true, waitMs: 3000, message: MSG_RELAY_FAIL };
   }
   return { nextMode: 'direct', usedFallback: false, recutPeer: false, waitMs: 0, message: MSG_STILL_TRYING };
 }
@@ -236,12 +240,18 @@ export class PeerTransport implements Transport {
   private autoMode = false;
   private hostedOnce = false;
   private unavail = 0;
-  /** Guest-only: first attempt is always 'direct' (1.0.2 ICE). Switches to 'relay' only after that fails. */
+  /** Guest-only: first attempt allows every path; switches to relay-only after that times out. */
   iceMode: IceMode = 'direct';
   usedFallback = false;
   lastStatus: NetStatus = 'starting';
   lastDetail = '';
-  constructor(private ice: IceSettings = {}) {}
+  constructor(private ice: IceSettings = {}) {
+    // `?relay=1` (testing / stubborn networks): both phones use the relay only, from the first attempt.
+    if (typeof location !== 'undefined' && /[?&]relay=1(&|$|#)/.test(location.search + location.hash)) {
+      this.iceMode = 'relay';
+      this.usedFallback = true;
+    }
+  }
 
   debug(): TransportDebug {
     return {
@@ -284,7 +294,7 @@ export class PeerTransport implements Transport {
   }
 
   private makePeer(id?: string): Peer {
-    // Host, and the guest's first attempt, use the exact 1.0.2 ICE list (or the user's custom TURN).
+    // Both seats always carry STUN + TURN. The guest's retry adds iceTransportPolicy 'relay' (TURN only).
     const iceServersList = this.iceMode === 'relay' ? fallbackIceServers(this.ice) : iceServers(this.ice);
     const config: RTCConfiguration = { iceServers: iceServersList };
     if (this.iceMode === 'relay') config.iceTransportPolicy = 'relay';
@@ -308,6 +318,11 @@ export class PeerTransport implements Transport {
 
   private startHost() {
     if (this.dead) return;
+    if (!remoteIceReady()) {
+      this.status('starting');
+      void loadRemoteIce().then(() => this.startHost());
+      return;
+    }
     this.resetPeer();
     this.status('starting');
     const peer = this.makePeer(peerIdFor(this.room, PREFIX));
@@ -377,6 +392,11 @@ export class PeerTransport implements Transport {
 
   private startGuest() {
     if (this.dead) return;
+    if (!remoteIceReady()) {
+      this.status('starting');
+      void loadRemoteIce().then(() => this.startGuest());
+      return;
+    }
     if (!this.peer || this.peer.destroyed) {
       this.resetPeer();
       this.status(this.iceMode === 'relay' ? 'reconnecting' : 'starting', this.iceMode === 'relay' ? MSG_DIRECT_FAIL : undefined);
@@ -417,7 +437,7 @@ export class PeerTransport implements Transport {
       return;
     }
     this.status(this.attempt ? 'reconnecting' : 'connecting', this.iceMode === 'relay' ? MSG_DIRECT_FAIL : undefined);
-    // Handshake options are unchanged from 1.0.2; only the Peer ICE config may differ on a later attempt.
+    // Handshake options are unchanged; only the Peer ICE policy differs on a later attempt.
     const conn = this.peer.connect(peerIdFor(this.room, PREFIX), { reliable: true, serialization: 'json' });
     const timeoutMs = this.iceMode === 'relay' ? RELAY_DIAL_MS : DIRECT_DIAL_MS;
     const timeout = setTimeout(() => {
